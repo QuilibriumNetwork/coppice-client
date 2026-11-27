@@ -1,0 +1,13 @@
+set(CMAKE_SYSTEM_NAME Generic)
+set(CMAKE_SYSTEM_PROCESSOR wasm32)
+set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+set(CMAKE_C_COMPILER "$ENV{COPPICE_BROWSER_TOOLS}/zig-cc")
+set(CMAKE_ASM_COMPILER "$ENV{COPPICE_BROWSER_TOOLS}/zig-cc")
+set(CMAKE_AR "$ENV{COPPICE_BROWSER_TOOLS}/zig-ar")
+set(CMAKE_RANLIB "$ENV{COPPICE_BROWSER_TOOLS}/zig-ranlib")
+# Only public signature verification is exported on this target. Cross-compile
+# the pinned portable implementation without CPU dispatch, threads or system RNG.
+set(OQS_DIST_BUILD OFF CACHE BOOL "" FORCE)
+set(OQS_PERMIT_UNSUPPORTED_ARCHITECTURE ON CACHE BOOL "" FORCE)
+set(OQS_EMBEDDED_BUILD ON CACHE BOOL "" FORCE)
+set(OQS_OPT_TARGET generic CACHE STRING "" FORCE)

@@ -1,0 +1,29 @@
+[package]
+name = "coppice-browser-client"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+description = "Protected Coppice accounts and endpoints for browser and Electron workers"
+publish = false
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+coppice-client = { path = "../.." }
+coppice-mobile = { path = "../../ffi" }
+chacha20poly1305 = "0.10.1"
+getrandom = "0.2.17"
+hex = "0.4.3"
+rusqlite = { version = "0.41.1", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha3 = "0.10.8"
+zeroize = "1.8.1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2.17", features = ["custom"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

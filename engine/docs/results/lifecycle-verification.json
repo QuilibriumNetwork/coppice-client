@@ -1,0 +1,31 @@
+{
+  "suite": "NTRU-HPS-2048-677 / Falcon-padded-512 / SHAKE256 / ChaCha20-Poly1305",
+  "native_platforms_qualified": false,
+  "test_results": {
+    "all_features_all_targets": {
+      "passed": 128,
+      "executables": 22
+    },
+    "default_all_targets": {
+      "passed": 100,
+      "executables": 18
+    },
+    "parser_asan": {
+      "executions": 185700,
+      "seconds": 21,
+      "startup_overflow_and_source_symbolization_verified": true
+    },
+    "stateful_asan": {
+      "executions": 516,
+      "seconds": 241,
+      "startup_overflow_and_source_symbolization_verified": true
+    }
+  },
+  "checks": {
+    "format": true,
+    "clippy_all_features_all_targets_warnings_denied": true,
+    "rustdoc_all_features_warnings_denied": true,
+    "chat_attachment_and_paged_history": true,
+    "unchanged_vendored_source_files": 230
+  }
+}

@@ -1,0 +1,102 @@
+{
+  "suite": "NTRU-HPS-2048-677 / Falcon-padded-512 / SHAKE256 / ChaCha20-Poly1305",
+  "scope": "Confirmed items 1-4, then 6: CPU scaling, large owner logs/history, archive retention, broader testing, deployment composition",
+  "native_platforms_qualified": false,
+  "test_results": {
+    "all_features_all_targets": {
+      "passed": 148,
+      "executables": 24
+    },
+    "default_all_targets": {
+      "passed": 116,
+      "executables": 19
+    },
+    "parser_asan_final": {
+      "executions": 82881,
+      "seconds": 31,
+      "new_corpus_units": 67,
+      "startup_overflow_and_source_symbolization_verified": true
+    },
+    "parser_asan_earlier_followup": {
+      "executions": 273279,
+      "seconds": 31,
+      "new_corpus_units": 634,
+      "startup_overflow_and_source_symbolization_verified": true
+    },
+    "stateful_asan_final": {
+      "executions": 426,
+      "seconds": 241,
+      "new_corpus_units": 17,
+      "startup_overflow_and_source_symbolization_verified": true
+    },
+    "research_tests": {
+      "passed": 143
+    }
+  },
+  "checks": {
+    "format": true,
+    "clippy_all_features_all_targets_warnings_denied": true,
+    "rustdoc_all_features_warnings_denied": true,
+    "chat_attachment_and_paged_history": true,
+    "research_vectors": true,
+    "unchanged_vendored_source_files": 230,
+    "local_document_links": true
+  },
+  "protocol_regressions": {
+    "membership_churn_epochs": 40,
+    "offline_owner_changes_with_gc_and_sqlite_restart": 20,
+    "compact_checkpoint_unit_replacements": 25,
+    "real_approved_handoff_log_exceeds_8_mib": true,
+    "frozen_endpoint_migrations": "v2-v7 to v8",
+    "sqlite_section_migration": "format 2 to format 3",
+    "approval_display_substitution_rejected_before_and_after_permit": true,
+    "raw_rpc_compaction_intent_reconstructed_from_owner_catalogs": true,
+    "full_seen_mailbox_page_reports_more": true,
+    "legacy_cursor_forgetting_preserves_replay_state": true,
+    "uncertain_offer_lease_cannot_be_reassigned": true,
+    "retained_inline_and_paged_history_reclaims_unrelated_eras_and_preserves_embedded_attachments": true
+  },
+  "deployment_fixture": {
+    "members": 16,
+    "relay_processes": 2,
+    "messages_per_recipient": 3,
+    "owner_offline": true,
+    "endpoint_restart": true,
+    "relay_restart": true,
+    "relay_failover": true,
+    "protected_provider_ipc": true,
+    "source_concealment": false,
+    "native_keystore": false
+  },
+  "limits": "Research implementation; no independent audit, native-keystore qualification or actual concealed-origin provider qualification in this batch. The deployment fixture uses direct loopback, volatile witnesses and a synthetic owner KEM provider.",
+  "lifecycle_measurements": {
+    "8": {
+      "artifact": "lifecycle-optimized-8.json",
+      "wall_seconds": 11.68192854244262,
+      "user_cpu_seconds": 8.675835,
+      "system_cpu_seconds": 1.742178,
+      "peak_rss_bytes": 84983808,
+      "rss_scope": "entire fixture process: all endpoints, owner and replicas; not per endpoint",
+      "network_scope": "canonical in-process RPC/repair payloads; excludes actual libp2p/TCP/IP and anonymity transport"
+    },
+    "16": {
+      "artifact": "lifecycle-optimized-16.json",
+      "wall_seconds": 31.62859237473458,
+      "user_cpu_seconds": 24.088053,
+      "system_cpu_seconds": 5.27831,
+      "peak_rss_bytes": 165478400,
+      "rss_scope": "entire fixture process: all endpoints, owner and replicas; not per endpoint",
+      "network_scope": "canonical in-process RPC/repair payloads; excludes actual libp2p/TCP/IP and anonymity transport"
+    },
+    "32": {
+      "artifact": "lifecycle-optimized-32.json",
+      "wall_seconds": 97.9428497501649,
+      "user_cpu_seconds": 70.57327,
+      "system_cpu_seconds": 15.600559,
+      "peak_rss_bytes": 513884160,
+      "rss_scope": "entire fixture process: all endpoints, owner and replicas; not per endpoint",
+      "network_scope": "canonical in-process RPC/repair payloads; excludes actual libp2p/TCP/IP and anonymity transport"
+    }
+  },
+  "lifecycle_measurements_scope": "Fresh 8/16/32 runs executed sequentially after heavy validation; real primitives, SQLite endpoints/owner/two replicas, synthetic volatile witnesses/KEM, in-process framed RPC; CPU/RSS cover the entire fixture."
+}

@@ -1,0 +1,4 @@
+module CoppiceMobile {
+    header "coppice_mobile.h"
+    export *
+}

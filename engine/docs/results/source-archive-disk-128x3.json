@@ -1,0 +1,140 @@
+{
+  "segments_per_cycle": 128,
+  "cycles": 3,
+  "root_store": "SQLite + separate FileWitness",
+  "endpoint_and_transport": "volatile one-device fixture",
+  "rounds": [
+    {
+      "cycle": 0,
+      "before_collection": {
+        "ciphertext_bytes": 1682285,
+        "database_file_bytes": 2871296,
+        "wal_file_bytes": 4173592,
+        "database_pages": 701,
+        "free_pages": 0,
+        "page_bytes": 4096
+      },
+      "after_collection": {
+        "ciphertext_bytes": 204000,
+        "database_file_bytes": 2932736,
+        "wal_file_bytes": 4527912,
+        "database_pages": 716,
+        "free_pages": 573,
+        "page_bytes": 4096
+      },
+      "after_compaction_and_reopen": {
+        "ciphertext_bytes": 204000,
+        "database_file_bytes": 585728,
+        "wal_file_bytes": 0,
+        "database_pages": 143,
+        "free_pages": 0,
+        "page_bytes": 4096
+      },
+      "after_forget_collection_compaction_reopen": {
+        "ciphertext_bytes": 0,
+        "database_file_bytes": 53248,
+        "wal_file_bytes": 0,
+        "database_pages": 13,
+        "free_pages": 0,
+        "page_bytes": 4096
+      },
+      "verified_plaintexts": 128,
+      "collection_steps": 40,
+      "compaction_steps": 9,
+      "forget_collection_steps": 27,
+      "forget_compaction_steps": 8,
+      "seconds": 8.745
+    },
+    {
+      "cycle": 1,
+      "before_collection": {
+        "ciphertext_bytes": 1691315,
+        "database_file_bytes": 2859008,
+        "wal_file_bytes": 4157112,
+        "database_pages": 709,
+        "free_pages": 0,
+        "page_bytes": 4096
+      },
+      "after_collection": {
+        "ciphertext_bytes": 204000,
+        "database_file_bytes": 2965504,
+        "wal_file_bytes": 4536152,
+        "database_pages": 724,
+        "free_pages": 584,
+        "page_bytes": 4096
+      },
+      "after_compaction_and_reopen": {
+        "ciphertext_bytes": 204000,
+        "database_file_bytes": 573440,
+        "wal_file_bytes": 0,
+        "database_pages": 140,
+        "free_pages": 0,
+        "page_bytes": 4096
+      },
+      "after_forget_collection_compaction_reopen": {
+        "ciphertext_bytes": 0,
+        "database_file_bytes": 53248,
+        "wal_file_bytes": 0,
+        "database_pages": 13,
+        "free_pages": 0,
+        "page_bytes": 4096
+      },
+      "verified_plaintexts": 128,
+      "collection_steps": 40,
+      "compaction_steps": 10,
+      "forget_collection_steps": 27,
+      "forget_compaction_steps": 8,
+      "seconds": 7.951
+    },
+    {
+      "cycle": 2,
+      "before_collection": {
+        "ciphertext_bytes": 1684915,
+        "database_file_bytes": 2871296,
+        "wal_file_bytes": 4161232,
+        "database_pages": 707,
+        "free_pages": 0,
+        "page_bytes": 4096
+      },
+      "after_collection": {
+        "ciphertext_bytes": 204000,
+        "database_file_bytes": 2953216,
+        "wal_file_bytes": 4548512,
+        "database_pages": 721,
+        "free_pages": 574,
+        "page_bytes": 4096
+      },
+      "after_compaction_and_reopen": {
+        "ciphertext_bytes": 204000,
+        "database_file_bytes": 602112,
+        "wal_file_bytes": 0,
+        "database_pages": 147,
+        "free_pages": 0,
+        "page_bytes": 4096
+      },
+      "after_forget_collection_compaction_reopen": {
+        "ciphertext_bytes": 0,
+        "database_file_bytes": 53248,
+        "wal_file_bytes": 0,
+        "database_pages": 13,
+        "free_pages": 0,
+        "page_bytes": 4096
+      },
+      "verified_plaintexts": 128,
+      "collection_steps": 40,
+      "compaction_steps": 9,
+      "forget_collection_steps": 27,
+      "forget_compaction_steps": 9,
+      "seconds": 7.806
+    }
+  ],
+  "measurement": {
+    "date": "2026-11-02",
+    "os": "Darwin 25.6.0",
+    "architecture": "arm64",
+    "rust": "rustc 1.92.0 (ded5c06cf 2025-12-08)",
+    "command": "cargo run --release --features sqlite --example source_archive_disk --locked --offline -- 128 3",
+    "scope": "Source archive object database and WAL file lengths only. One local synthetic device; endpoint/transport volatile. FileWitness in a separate local directory; no physical-erasure, native-keystore, RSS or large-group claim.",
+    "timing_note": "Other verification tasks ran concurrently; cycle wall times are not isolated latency/throughput benchmarks."
+  }
+}

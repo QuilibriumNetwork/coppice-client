@@ -1,0 +1,17 @@
+{
+  "segments": 1000,
+  "live_staging_limit": 2,
+  "live_before": 41208,
+  "live_after": 41376,
+  "source_root_bytes": 1213,
+  "source_peak_state": 88889,
+  "index_bytes_before_collection": 18493445,
+  "index_bytes_after_collection": 1594840,
+  "collection_reclaimed_bytes": 16898605,
+  "collection_steps": 400,
+  "collection_seconds": 0.115,
+  "export_steps": 19,
+  "grant_root_bytes": 6385,
+  "setup_seconds": 5.342,
+  "total_seconds": 5.508
+}

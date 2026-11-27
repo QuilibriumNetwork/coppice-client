@@ -1,0 +1,18 @@
+{
+  "private_exchange_raw_bytes": 7767942,
+  "devices": 128,
+  "removals": 7,
+  "tickets_per_node_purpose": 8,
+  "setup_upload": 20670080,
+  "setup_download": 74772352,
+  "setup_requests": 6614,
+  "genesis_upload": 501760,
+  "genesis_download": 50048,
+  "changes_upload": 2380288,
+  "changes_download": 81792,
+  "return_upload": 1152,
+  "return_download": 7296,
+  "return_requests": 4,
+  "return_membership_reads": 0,
+  "seconds": 46.77
+}

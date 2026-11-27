@@ -1,0 +1,36 @@
+[package]
+name = "coppice-client"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+description = "Application-independent Coppice clients, durable sends and mobile storage"
+
+[dependencies]
+coppice = { path = "engine" }
+chacha20poly1305 = "0.10.1"
+zeroize = "1.8.1"
+sha3 = "0.10.8"
+rand = "0.8.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+hex = "0.4.3"
+
+[features]
+default = ["sqlite"]
+sqlite = ["coppice/sqlite"]
+apple-keychain = ["coppice/apple-keychain"]
+
+[workspace]
+members = ["engine", "ffi", "browser", "browser/client"]
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+# Protocol lifecycle tests exercise many complete eras. Keep assertions and overflow
+# checks, while avoiding the pathological cost of unoptimized SHAKE/serialization.
+[profile.test]
+opt-level = 2
+debug-assertions = true
+overflow-checks = true
+

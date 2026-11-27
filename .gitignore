@@ -1,0 +1,51 @@
+# Build outputs (Cargo, the browser build, binding and Android checks)
+/target/
+/build/
+**/target/
+
+# Rust
+**/*.rs.bk
+*.profraw
+*.profdata
+
+# cargo-fuzz working directories (keep engine/fuzz/fixtures)
+/engine/fuzz/target/
+/engine/fuzz/corpus/
+/engine/fuzz/artifacts/
+/engine/fuzz/coverage/
+
+# Node and the browser binding
+node_modules/
+/browser/client/pkg/
+
+# Python tool caches
+__pycache__/
+*.py[cod]
+
+# Android and Gradle
+.gradle/
+local.properties
+.cxx/
+*.iml
+
+# Apple and Xcode
+*.xcuserstate
+xcuserdata/
+DerivedData/
+.build/
+.swiftpm/
+
+# Editors and operating systems
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Logs, local environment and patch leftovers
+*.log
+.env
+.env.*
+*.orig
+*.rej

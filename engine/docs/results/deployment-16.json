@@ -1,0 +1,1 @@
+{"members":16,"relay_processes":2,"messages_per_recipient":3,"owner_offline":true,"endpoint_restart":true,"relay_restart":true,"relay_failover":true,"protected_provider_ipc":true,"source_concealment":false,"native_keystore":false}
