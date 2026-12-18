@@ -3,11 +3,13 @@ use crate::DeliveryItem;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::{
     fs::{File, OpenOptions},
-    path::Path,
+    path::{Path, PathBuf},
 };
 // Two selective index probes. A LEFT JOIN plus an OR here causes a group-wide
 // objects × indexes scan for every enrollment/object fetch as inventories grow.
 const WAKE_RETENTION_SECONDS: u64 = 86400;
+/// Tombstones kept before the longest-retired ones are forgotten.
+const MAX_TOMBSTONES: u64 = 1_000_000;
 const CLOCK: &str = "SELECT stamp FROM replica_clock WHERE singleton=1";
 const LOOKUP_IDS: &str = "SELECT id FROM replica_objects WHERE grp=?1 AND id=?2 UNION SELECT o.id FROM replica_indexes i JOIN replica_objects o ON o.id=i.id WHERE i.grp=?1 AND i.selector=?2 AND o.grp=?1 ORDER BY id LIMIT 4097";
 fn storage(e: impl std::fmt::Display) -> Error {
@@ -54,11 +56,14 @@ fn write_wake(tx: &rusqlite::Transaction<'_>, scope: Id, now: u64) -> Result<()>
 pub struct SqliteReplicaStore {
     db: Connection,
     _lock: Option<File>,
+    tombstone_limit: u64,
 }
 impl SqliteReplicaStore {
     /// Open a single-writer server database with durable indexes, tombstones and stream ID.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
+        let mut lock_name = path.as_os_str().to_os_string();
+        lock_name.push(".replica-lock");
         let mut options = OpenOptions::new();
         options.create(true).truncate(false).read(true).write(true);
         #[cfg(unix)]
@@ -66,9 +71,7 @@ impl SqliteReplicaStore {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let lock = options
-            .open(path.with_extension("replica-lock"))
-            .map_err(storage)?;
+        let lock = options.open(PathBuf::from(lock_name)).map_err(storage)?;
         crate::storage::try_lock_file(&lock)?;
         let db = Connection::open(path).map_err(storage)?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
@@ -81,12 +84,13 @@ impl SqliteReplicaStore {
         CREATE TABLE IF NOT EXISTS replica_indexes(grp BLOB NOT NULL,selector BLOB NOT NULL,id BLOB NOT NULL,PRIMARY KEY(grp,selector,id));
         CREATE TABLE IF NOT EXISTS replica_mail(sequence INTEGER PRIMARY KEY AUTOINCREMENT,grp BLOB NOT NULL,mailbox BLOB NOT NULL,id BLOB NOT NULL,UNIQUE(grp,mailbox,id));
         CREATE INDEX IF NOT EXISTS replica_mail_lookup ON replica_mail(grp,mailbox,sequence);
+        CREATE INDEX IF NOT EXISTS replica_mail_object ON replica_mail(id);
         CREATE TABLE IF NOT EXISTS replica_wakes(scope BLOB PRIMARY KEY,sequence INTEGER NOT NULL,stamp INTEGER NOT NULL);
         CREATE INDEX IF NOT EXISTS replica_wake_expiry ON replica_wakes(stamp);
         CREATE TABLE IF NOT EXISTS replica_wake_sequence(singleton INTEGER PRIMARY KEY CHECK(singleton=1),sequence INTEGER NOT NULL);
         INSERT OR IGNORE INTO replica_wake_sequence VALUES(1,0);
         CREATE TABLE IF NOT EXISTS replica_gossip(id BLOB PRIMARY KEY);
-        CREATE TABLE IF NOT EXISTS replica_tombstones(id BLOB PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS replica_tombstones(id BLOB PRIMARY KEY,retired_at INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS replica_clock(singleton INTEGER PRIMARY KEY CHECK(singleton=1),stamp INTEGER NOT NULL);
         INSERT OR IGNORE INTO replica_clock VALUES(1,0);
         CREATE TABLE IF NOT EXISTS replica_usage(singleton INTEGER PRIMARY KEY CHECK(singleton=1),objects INTEGER NOT NULL,bytes INTEGER NOT NULL);
@@ -112,6 +116,32 @@ impl SqliteReplicaStore {
         CREATE TRIGGER IF NOT EXISTS replica_group_usage_delete AFTER DELETE ON replica_objects BEGIN
           UPDATE replica_group_usage SET objects=objects-1,bytes=bytes-length(OLD.body) WHERE grp=OLD.grp; END;").map_err(storage)?;
         let stream: Id = crypto::random();
+        let has_retired_at = {
+            let mut stmt = db
+                .prepare("PRAGMA table_info(replica_tombstones)")
+                .map_err(storage)?;
+            let mut rows = stmt.query([]).map_err(storage)?;
+            let mut found = false;
+            while let Some(r) = rows.next().map_err(storage)? {
+                if r.get::<_, String>(1).map_err(storage)? == "retired_at" {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_retired_at {
+            db.execute(
+                "ALTER TABLE replica_tombstones ADD COLUMN retired_at INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .map_err(storage)?;
+        }
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS replica_tombstones_age ON replica_tombstones(retired_at)",
+            [],
+        )
+        .map_err(storage)?;
         db.execute(
             "INSERT OR IGNORE INTO replica_meta(name,value) VALUES('stream',?1)",
             [stream.as_slice()],
@@ -120,6 +150,7 @@ impl SqliteReplicaStore {
         Ok(Self {
             db,
             _lock: Some(lock),
+            tombstone_limit: MAX_TOMBSTONES,
         })
     }
     /// Resume from a stable, independently provisioned service pin after owner changes.
@@ -164,7 +195,11 @@ impl SqliteReplicaStore {
         .map_err(storage)?;
         db.busy_timeout(std::time::Duration::from_secs(2))
             .map_err(storage)?;
-        Ok(Self { db, _lock: None })
+        Ok(Self {
+            db,
+            _lock: None,
+            tombstone_limit: MAX_TOMBSTONES,
+        })
     }
     /// Change arrival-stream identity after restoring/cloning a server backup. Clients rescan
     /// safely using their retained endpoint replay markers instead of carrying stale offsets.
@@ -627,10 +662,23 @@ impl ReplicaStore for SqliteReplicaStore {
         if limit == 0 || limit > 256 {
             return Err(Error::Limit);
         }
-        let mut statement=self.db.prepare("SELECT sequence,id FROM replica_mail WHERE grp=?1 AND mailbox=?2 AND sequence>?3 ORDER BY sequence").map_err(storage)?;
+        let mut statement = self
+            .db
+            .prepare(
+                "SELECT m.sequence, m.id FROM replica_mail m \
+                 INNER JOIN replica_objects o ON o.id = m.id \
+                 WHERE m.grp=?1 AND m.mailbox=?2 AND m.sequence>?3 \
+                 ORDER BY m.sequence LIMIT ?4",
+            )
+            .map_err(storage)?;
         let rows = statement
             .query_map(
-                params![group.as_slice(), mailbox.as_slice(), number(after)?],
+                params![
+                    group.as_slice(),
+                    mailbox.as_slice(),
+                    number(after)?,
+                    limit as i64
+                ],
                 |r| Ok((unsigned(r, 0)?, r.get::<_, Vec<u8>>(1)?)),
             )
             .map_err(storage)?;
@@ -706,19 +754,22 @@ impl ReplicaStore for SqliteReplicaStore {
             .map_err(storage)?;
         Ok(())
     }
+    /// Tombstones are bounded: beyond the limit the longest-retired ones are forgotten, so a
+    /// peer that still holds such an object can repair it here until the next collection
+    /// retires it again. Retirement itself never fails at the limit.
     fn retire(&mut self, ids: &[Id]) -> Result<usize> {
+        let limit = self.tombstone_limit;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
-        let tombstones: u64 = tx
-            .query_row("SELECT count(*) FROM replica_tombstones", [], |r| {
-                unsigned(r, 0)
-            })
+        let now: i64 = tx
+            .query_row(
+                "SELECT stamp FROM replica_clock WHERE singleton=1",
+                [],
+                |r| r.get(0),
+            )
             .map_err(storage)?;
-        if tombstones + ids.len() as u64 > 1_000_000 {
-            return Err(Error::Limit);
-        }
         let mut removed = 0;
         for id in ids {
             let count = tx
@@ -729,14 +780,34 @@ impl ReplicaStore for SqliteReplicaStore {
             }
             removed += count;
             tx.execute(
-                "INSERT OR IGNORE INTO replica_tombstones(id) VALUES(?1)",
-                [id.as_slice()],
+                "INSERT OR REPLACE INTO replica_tombstones(id, retired_at) VALUES(?1, ?2)",
+                params![id.as_slice(), now],
             )
             .map_err(storage)?;
             tx.execute("DELETE FROM replica_indexes WHERE id=?1", [id.as_slice()])
                 .map_err(storage)?;
+            tx.execute("DELETE FROM replica_mail WHERE id=?1", [id.as_slice()])
+                .map_err(storage)?;
             tx.execute("DELETE FROM replica_gossip WHERE id=?1", [id.as_slice()])
                 .map_err(storage)?;
+        }
+        let tombstones: u64 = tx
+            .query_row("SELECT count(*) FROM replica_tombstones", [], |r| {
+                unsigned(r, 0)
+            })
+            .map_err(storage)?;
+        if tombstones > limit {
+            let excess = tombstones.saturating_sub(limit);
+            // Insertion order breaks ties. Ordering equal stamps by id would let a tombstone
+            // written by this very call be forgotten before older ones whenever the retention
+            // clock has not advanced between collections.
+            tx.execute(
+                "DELETE FROM replica_tombstones WHERE rowid IN (\
+                     SELECT rowid FROM replica_tombstones ORDER BY retired_at ASC, rowid ASC LIMIT ?1\
+                 )",
+                [number(excess)?],
+            )
+            .map_err(storage)?;
         }
         tx.commit().map_err(storage)?;
         Ok(removed)
@@ -773,5 +844,124 @@ mod query_tests {
                 || s.contains("SCAN replica_objects")),
             "{details:?}"
         );
+    }
+
+    #[test]
+    fn mailbox_query_uses_index_and_retire_cleans_mail_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SqliteReplicaStore::open(dir.path().join("mail-plan")).unwrap();
+        let details = {
+            let mut q = store
+                .db
+                .prepare(
+                    "EXPLAIN QUERY PLAN \
+                     SELECT m.sequence, m.id FROM replica_mail m \
+                     INNER JOIN replica_objects o ON o.id = m.id \
+                     WHERE m.grp=?1 AND m.mailbox=?2 AND m.sequence>?3 \
+                     ORDER BY m.sequence LIMIT ?4",
+                )
+                .unwrap();
+            let rows = q
+                .query_map(
+                    params![[1u8; 32].as_slice(), [2u8; 32].as_slice(), 0i64, 16i64],
+                    |r| r.get::<_, String>(3),
+                )
+                .unwrap()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .unwrap();
+            rows
+        };
+        assert!(
+            details
+                .iter()
+                .any(|s| s.contains("SEARCH m") && s.contains("replica_mail_lookup")),
+            "{details:?}"
+        );
+        assert!(
+            details
+                .iter()
+                .any(|s| s.contains("SEARCH o") && (s.contains("INDEX") || s.contains("PRIMARY KEY"))),
+            "{details:?}"
+        );
+        assert!(
+            !details.iter().any(|s| s.contains("SCAN ")),
+            "{details:?}"
+        );
+
+        // Insert a synthetic object + mail row, retire it, and assert replica_mail is cleaned up.
+        let gid = [3u8; 32];
+        let mbox = [4u8; 32];
+        let oid = [5u8; 32];
+        store
+            .db
+            .execute(
+                "INSERT INTO replica_objects(id, grp, cipher, body, accepted) VALUES(?1, ?2, ?3, ?4, 1)",
+                params![oid.as_slice(), gid.as_slice(), oid.as_slice(), b"x".as_slice()],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO replica_mail(grp, mailbox, id) VALUES(?1, ?2, ?3)",
+                params![gid.as_slice(), mbox.as_slice(), oid.as_slice()],
+            )
+            .unwrap();
+        assert_eq!(store.retire(&[oid]).unwrap(), 1);
+        let remaining: i64 = store
+            .db
+            .query_row("SELECT count(*) FROM replica_mail WHERE id=?1", [oid.as_slice()], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn tombstone_limit_forgets_the_longest_retired_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SqliteReplicaStore::open(dir.path().join("tombstones")).unwrap();
+        store.tombstone_limit = 3;
+        // Only an object that is actually deleted leaves a tombstone, so store one per id first.
+        let retire = |store: &mut SqliteReplicaStore, ids: &[u8]| {
+            let ids = ids.iter().map(|id| [*id; 32]).collect::<Vec<Id>>();
+            for id in &ids {
+                store
+                    .db
+                    .execute(
+                        "INSERT INTO replica_objects(id, grp, cipher, body, accepted) VALUES(?1, ?2, ?1, ?3, 1)",
+                        params![id.as_slice(), [0xAAu8; 32].as_slice(), b"x".as_slice()],
+                    )
+                    .unwrap();
+            }
+            assert_eq!(store.retire(&ids).unwrap(), ids.len());
+        };
+        let retired = |store: &SqliteReplicaStore, ids: &[u8]| {
+            ids.iter()
+                .map(|id| store.is_retired([*id; 32]).unwrap())
+                .collect::<Vec<_>>()
+        };
+        // The retention clock never advances here, so every tombstone carries the same stamp
+        // and only insertion order can tell old from new.
+        for id in [9u8, 1, 5] {
+            retire(&mut store, &[id]);
+        }
+        assert_eq!(retired(&store, &[9, 1, 5]), [true, true, true]);
+        retire(&mut store, &[7]);
+        assert_eq!(retired(&store, &[9, 1, 5, 7]), [false, true, true, true]);
+        // An object that came back and is retired again refreshes its tombstone.
+        retire(&mut store, &[1]);
+        retire(&mut store, &[8]);
+        assert_eq!(retired(&store, &[1, 5, 7, 8]), [true, false, true, true]);
+        // One oversized batch keeps its own most recent ids, whatever their byte order.
+        retire(&mut store, &[6, 4, 3, 2]);
+        assert_eq!(
+            retired(&store, &[1, 7, 8, 6, 4, 3, 2]),
+            [false, false, false, false, true, true, true]
+        );
+        // Refreshing a tombstone under a later clock stamp keeps it just the same.
+        store.advance_retention_clock(50).unwrap();
+        retire(&mut store, &[4]);
+        retire(&mut store, &[10]);
+        assert_eq!(retired(&store, &[4, 3, 2, 10]), [true, false, true, true]);
     }
 }
