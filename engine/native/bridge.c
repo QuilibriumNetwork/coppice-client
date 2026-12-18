@@ -1,6 +1,8 @@
 /* Coppice's small ABI bridge to the maintained liboqs public API.
  * This file contains no cryptographic algorithm implementation. */
 #include <oqs/oqs.h>
+#include <oqs/sha3.h>
+#include <string.h>
 
 _Static_assert(OQS_KEM_ntru_hps2048677_length_public_key == 930, "NTRU public encoding changed");
 _Static_assert(OQS_KEM_ntru_hps2048677_length_secret_key == 1234, "NTRU private encoding changed");
@@ -11,7 +13,23 @@ _Static_assert(OQS_SIG_falcon_padded_512_length_secret_key == 1281, "Falcon priv
 _Static_assert(OQS_SIG_falcon_padded_512_length_signature == 666, "padded Falcon encoding changed");
 
 int coppice_crypto_init(void) {
+    static const uint8_t expected_empty_sha3_256[32] = {
+        0xa7, 0xff, 0xc6, 0xf8, 0xbf, 0x1e, 0xd7, 0x66,
+        0x51, 0xc1, 0x47, 0x56, 0xa0, 0x61, 0xd6, 0x62,
+        0xf5, 0x80, 0xff, 0x4d, 0xe4, 0x3b, 0x49, 0xfa,
+        0x82, 0xd8, 0x0a, 0x4b, 0x80, 0xf8, 0x43, 0x4a,
+    };
     OQS_init();
+    /* Eagerly initialize liboqs's lazy XKCP SHA-3/SHAKE dispatch tables while
+     * serialized under Rust's OnceLock, preventing concurrent first-use races
+     * on platforms without pthread_once or with AVX-512 callback promotion. */
+    uint8_t sha3_out[32] = {0};
+    uint8_t shake_out[32] = {0};
+    OQS_SHA3_sha3_256(sha3_out, sha3_out, 0);
+    OQS_SHA3_shake256(shake_out, sizeof(shake_out), shake_out, 0);
+    if (memcmp(sha3_out, expected_empty_sha3_256, sizeof(sha3_out)) != 0) {
+        return -1;
+    }
     size_t kems = 0, signatures = 0;
     for (int i = 0; i < OQS_KEM_alg_count(); i++) {
         kems += OQS_KEM_alg_is_enabled(OQS_KEM_alg_identifier((size_t)i)) != 0;
