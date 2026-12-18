@@ -3493,7 +3493,12 @@ impl State {
         common: Id,
         capsule: &Secret,
     ) -> Result<Vec<Wrapper>> {
-        let mut wrappers = Vec::new();
+        if cover.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Pre-resolve every cover target up front so missing catalog/node/ticket errors
+        // remain deterministic before any parallel KEM work begins.
+        let mut targets: Vec<(usize, &Cover, &[u8])> = Vec::with_capacity(cover.len());
         for (index, c) in cover.iter().enumerate() {
             let n = self
                 .catalogs
@@ -3505,7 +3510,13 @@ impl State {
                 .iter()
                 .find(|t| t.id == c.ticket)
                 .ok_or(Error::State)?;
-            let (kem, shared) = crypto::encapsulate(&ticket.pk)?;
+            targets.push((index, c, ticket.pk.as_slice()));
+        }
+        // Build the cover Merkle tree once (O(C)) instead of rebuilding it on every wrapper (O(C^2)).
+        let tree = directory::CoverTree::build(&self.config.group, cover)?;
+        let group = &self.config.group;
+        let wrap_one = |index: usize, c: &Cover, pk: &[u8]| -> Result<Wrapper> {
+            let (kem, shared) = crypto::encapsulate(pk)?;
             let mut w = Wrapper {
                 checkpoint,
                 certificate: Vec::new(),
@@ -3515,15 +3526,54 @@ impl State {
                 common,
                 kem,
                 capsule: Vec::new(),
-                proof: directory::cover_proof(&self.config.group, cover, index)?,
+                proof: tree.proof(index)?,
             };
             w.capsule = crypto::seal_derived(
                 &shared,
                 b"entry wrapper",
-                &w.context(&self.config.group),
+                &w.context(group),
                 &capsule.0,
             )?;
-            wrappers.push(w);
+            Ok(w)
+        };
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(targets.len() / 8);
+            if workers > 1 {
+                let chunk_size = targets.len().div_ceil(workers);
+                let chunk_results: Vec<Result<Vec<Wrapper>>> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = targets
+                        .chunks(chunk_size)
+                        .map(|chunk| {
+                            scope.spawn(move || {
+                                let mut out = Vec::with_capacity(chunk.len());
+                                for &(index, c, pk) in chunk {
+                                    out.push(wrap_one(index, c, pk)?);
+                                }
+                                Ok(out)
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().unwrap_or(Err(Error::State)))
+                        .collect()
+                });
+                let mut wrappers = Vec::with_capacity(targets.len());
+                for part in chunk_results {
+                    wrappers.extend(part?);
+                }
+                return Ok(wrappers);
+            }
+        }
+
+        let mut wrappers = Vec::with_capacity(targets.len());
+        for (index, c, pk) in targets {
+            wrappers.push(wrap_one(index, c, pk)?);
         }
         Ok(wrappers)
     }

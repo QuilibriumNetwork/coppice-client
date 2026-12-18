@@ -336,25 +336,46 @@ fn cover_levels(group: &Id, entries: &[Cover]) -> Result<Vec<Vec<Id>>> {
     }
     Ok(levels)
 }
-pub(crate) fn cover_root(group: &Id, entries: &[Cover]) -> Result<Id> {
-    Ok(cover_levels(group, entries)?.last().unwrap()[0])
+pub(crate) struct CoverTree {
+    count: usize,
+    levels: Vec<Vec<Id>>,
 }
+impl CoverTree {
+    pub(crate) fn build(group: &Id, entries: &[Cover]) -> Result<Self> {
+        Ok(Self {
+            count: entries.len(),
+            levels: cover_levels(group, entries)?,
+        })
+    }
+    pub(crate) fn root(&self) -> Id {
+        self.levels.last().unwrap()[0]
+    }
+    pub(crate) fn proof(&self, index: usize) -> Result<Proof> {
+        if index >= self.count {
+            return Err(Error::Malformed);
+        }
+        let mut i = index;
+        let mut siblings = Vec::with_capacity(self.levels.len().saturating_sub(1));
+        for level in self.levels.iter().take(self.levels.len() - 1) {
+            siblings.push(level[i ^ 1]);
+            i >>= 1;
+        }
+        Ok(Proof {
+            index: index as u64,
+            count: self.count as u64,
+            siblings,
+        })
+    }
+}
+pub(crate) fn cover_root(group: &Id, entries: &[Cover]) -> Result<Id> {
+    Ok(CoverTree::build(group, entries)?.root())
+}
+#[cfg(test)]
 pub(crate) fn cover_proof(group: &Id, entries: &[Cover], index: usize) -> Result<Proof> {
     if index >= entries.len() {
         return Err(Error::Malformed);
     }
-    let levels = cover_levels(group, entries)?;
-    let mut i = index;
-    let mut siblings = Vec::new();
-    for level in levels.iter().take(levels.len() - 1) {
-        siblings.push(level[i ^ 1]);
-        i >>= 1;
-    }
-    Ok(Proof {
-        index: index as u64,
-        count: entries.len() as u64,
-        siblings,
-    })
+    CoverTree::build(group, entries)?.proof(index)
 }
 pub(crate) fn verify_cover(
     group: &Id,
@@ -668,6 +689,44 @@ mod tests {
             let mut selected = cover[i].clone();
             selected.ticket[0] ^= 1;
             assert!(verify_cover(&group, &root, 7, &selected, &proof).is_err());
+        }
+    }
+    #[test]
+    fn cover_tree_matches_cover_proof_byte_for_byte_across_sizes() {
+        let group = [9; 32];
+        for count in [1usize, 2, 7, 16, 65, 258] {
+            let cover: Vec<_> = (0..count)
+                .map(|i| {
+                    let b = (i as u32).to_be_bytes();
+                    let mut node = [0u8; 32];
+                    node[..4].copy_from_slice(&b);
+                    let mut ticket = [0xA5u8; 32];
+                    ticket[..4].copy_from_slice(&b);
+                    Cover {
+                        catalog: [3; 32],
+                        node,
+                        ticket,
+                    }
+                })
+                .collect();
+            let tree = CoverTree::build(&group, &cover).unwrap();
+            let root = cover_root(&group, &cover).unwrap();
+            assert_eq!(tree.root(), root);
+            // Verify every index for small counts and sampled indices (start, middle, end) for large counts.
+            let sample: Vec<usize> = if count <= 65 {
+                (0..count).collect()
+            } else {
+                vec![0, 1, 15, 64, 127, 128, count / 2, count - 2, count - 1]
+            };
+            for i in sample {
+                let p_tree = tree.proof(i).unwrap();
+                let p_single = cover_proof(&group, &cover, i).unwrap();
+                assert_eq!(p_tree.index, p_single.index);
+                assert_eq!(p_tree.count, p_single.count);
+                assert_eq!(p_tree.siblings, p_single.siblings);
+                verify_cover(&group, &root, count as u64, &cover[i], &p_tree).unwrap();
+            }
+            assert!(tree.proof(count).is_err());
         }
     }
 }
