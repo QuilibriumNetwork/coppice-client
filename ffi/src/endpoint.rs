@@ -42,6 +42,13 @@ pub enum Mode {
     Create {
         bootstrap: Bytes,
         audience: Audience,
+        #[serde(default)]
+        creation_id: Option<Identifier>,
+    },
+    ResumeCreate {
+        creation_id: Identifier,
+        bootstrap: Bytes,
+        audience: Audience,
     },
     Existing,
     EnrollManagedGroup {
@@ -161,6 +168,10 @@ struct Metadata {
     initializing_pins: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_bootstrap: Option<Identifier>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    initializing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    creation_id: Option<Identifier>,
 }
 impl Metadata {
     fn decode(bytes: &[u8]) -> Result<Self> {
@@ -168,6 +179,8 @@ impl Metadata {
         if meta.version != (if meta.audience.is_managed() { 2 } else { 1 })
             || (meta.initializing_pins && !meta.audience.is_managed())
             || (meta.pending_bootstrap.is_some() && !meta.initializing_pins)
+            || (meta.initializing && meta.creation_id.is_none())
+            || meta.creation_id.is_some_and(|id| id.0 == [0; 32])
         {
             return Err(Error::Malformed);
         }
@@ -510,6 +523,8 @@ impl<K: KeyStore, T: Transport, A: MembershipService> Endpoint<K, T, A> {
                 audience,
                 initializing_pins: true,
                 pending_bootstrap: Some(digest),
+                initializing: false,
+                creation_id: None,
             };
             meta.persist(keys, name, None)?;
             meta
@@ -561,6 +576,7 @@ impl<K: KeyStore, T: Transport, A: MembershipService> Endpoint<K, T, A> {
             Mode::Create {
                 bootstrap,
                 audience,
+                creation_id: _,
             } if audience.is_managed() => {
                 if prior.is_some() {
                     return Err(Error::Conflict);
@@ -570,24 +586,41 @@ impl<K: KeyStore, T: Transport, A: MembershipService> Endpoint<K, T, A> {
             Mode::Create {
                 bootstrap,
                 audience,
+                creation_id,
             } => {
+                if creation_id.is_some_and(|id| id.0 == [0; 32]) {
+                    return Err(Error::Malformed);
+                }
                 if prior.is_some() || crate::platform::try_exists(&spec.path).map_err(|_| Error::State)? {
                     return Err(Error::Conflict);
                 }
                 let config = GroupConfig::from_secret_bytes(&bootstrap.0)?;
-                // Bound ABI message paging and result allocation regardless of imported limits.
-                if config.to_secret_bytes()?.len() > 64 * 1024 {
+                // Preflight mobile limits and owner contact BEFORE writing any protected metadata (UPSTREAM-L01).
+                if config.to_secret_bytes()?.len() > 64 * 1024
+                    || config.limits().message_bytes > 1024 * 1024
+                {
                     return Err(Error::Limit);
                 }
+                GovernanceContact::from_public_bytes(
+                    &spec.owner_contact.0,
+                    &config.delivery_config().authority_key,
+                )?;
                 audience.policy(config.group_id())?;
-                let metadata = Metadata {
+                let mut metadata = Metadata {
                     version: if audience.is_managed() { 2 } else { 1 },
                     group: Identifier(config.group_id()),
                     audience: audience.clone(),
                     initializing_pins: audience.is_managed(),
                     pending_bootstrap: None,
+                    initializing: creation_id.is_some(),
+                    creation_id: *creation_id,
                 };
                 metadata.persist(&mut keys, &name, None)?;
+                let reserved_ver = if metadata.initializing {
+                    Some(metadata.version_in(&keys, &name)?)
+                } else {
+                    None
+                };
                 // Reserve even unobserved roots. An absent record after creation
                 // is lost protected state, never permission to forget a revocation.
                 let empty = serde_json::to_vec(&Pin {
@@ -596,14 +629,98 @@ impl<K: KeyStore, T: Transport, A: MembershipService> Endpoint<K, T, A> {
                 })
                 .map_err(|_| Error::State)?;
                 for account in audience.accounts() {
-                    let name = format!("{}/account-{}", spec.namespace, hex::encode(account));
-                    if !keys.compare_exchange(&name, None, &empty)? {
+                    let pin_name = format!("{}/account-{}", spec.namespace, hex::encode(account));
+                    if !keys.compare_exchange(&pin_name, None, &empty)? {
                         return Err(Error::Conflict);
                     }
                 }
                 let store =
                     SqliteStore::open_with_key_store(&spec.path, keys.clone(), &spec.namespace)?;
-                (metadata, Client::create(store, config)?)
+                let client = Client::create(store, config)?;
+                if let Some(ver) = reserved_ver {
+                    metadata.initializing = false;
+                    metadata.persist(&mut keys, &name, Some(ver))?;
+                }
+                (metadata, client)
+            }
+            Mode::ResumeCreate {
+                creation_id,
+                bootstrap,
+                audience,
+            } => {
+                if creation_id.0 == [0; 32] || audience.is_managed() {
+                    return Err(Error::Malformed);
+                }
+                let config = GroupConfig::from_secret_bytes(&bootstrap.0)?;
+                if config.to_secret_bytes()?.len() > 64 * 1024
+                    || config.limits().message_bytes > 1024 * 1024
+                {
+                    return Err(Error::Limit);
+                }
+                GovernanceContact::from_public_bytes(
+                    &spec.owner_contact.0,
+                    &config.delivery_config().authority_key,
+                )?;
+                audience.policy(config.group_id())?;
+                let prior = prior.ok_or(Error::Unauthorized)?;
+                let mut metadata = Metadata::decode(&prior.secret)?;
+                if metadata.creation_id != Some(*creation_id)
+                    || metadata.group != Identifier(config.group_id())
+                    || metadata.audience != *audience
+                {
+                    return Err(Error::Conflict);
+                }
+                let client = if !metadata.initializing {
+                    if !crate::platform::is_file(&spec.path) {
+                        return Err(Error::Unauthorized);
+                    }
+                    for account in metadata.audience.accounts() {
+                        let pin_name = format!("{}/account-{}", spec.namespace, hex::encode(account));
+                        Pin::decode(&keys.read(&pin_name)?.ok_or(Error::Unauthorized)?.secret)?;
+                    }
+                    let store =
+                        SqliteStore::open_with_key_store(&spec.path, keys.clone(), &spec.namespace)?;
+                    Client::open(store)?
+                } else {
+                    let empty = serde_json::to_vec(&Pin {
+                        revision: 0,
+                        digest: Identifier([0; 32]),
+                    })
+                    .map_err(|_| Error::State)?;
+                    for account in audience.accounts() {
+                        let pin_name = format!("{}/account-{}", spec.namespace, hex::encode(account));
+                        match keys.read(&pin_name)? {
+                            None => {
+                                if !keys.compare_exchange(&pin_name, None, &empty)? {
+                                    return Err(Error::Conflict);
+                                }
+                            }
+                            Some(existing) => {
+                                let pin = Pin::decode(&existing.secret)?;
+                                if pin.revision != 0 || pin.digest.0 != [0; 32] {
+                                    return Err(Error::Conflict);
+                                }
+                            }
+                        }
+                    }
+                    let store =
+                        SqliteStore::open_with_key_store(&spec.path, keys.clone(), &spec.namespace)?;
+                    let client = if store.load()?.is_none() {
+                        Client::create(store, config)?
+                    } else {
+                        let reopened = Client::open(store)?;
+                        if reopened.delivery_config()?.to_service_bytes()
+                            != config.delivery_config().to_service_bytes()
+                        {
+                            return Err(Error::Conflict);
+                        }
+                        reopened
+                    };
+                    metadata.initializing = false;
+                    metadata.persist(&mut keys, &name, Some(prior.version))?;
+                    client
+                };
+                (metadata, client)
             }
             Mode::Existing | Mode::AdoptManagedGroup { .. } => {
                 let prior = prior.ok_or(Error::Unauthorized)?;
@@ -611,6 +728,9 @@ impl<K: KeyStore, T: Transport, A: MembershipService> Endpoint<K, T, A> {
                     return Err(Error::Unauthorized);
                 }
                 let metadata = Metadata::decode(&prior.secret)?;
+                if metadata.initializing {
+                    return Err(Error::Unauthorized);
+                }
                 for account in metadata.audience.accounts() {
                     let name = format!("{}/account-{}", spec.namespace, hex::encode(account));
                     Pin::decode(&keys.read(&name)?.ok_or(Error::Unauthorized)?.secret)?;

@@ -25,6 +25,13 @@ enum Mode {
     Create {
         group: Identifier,
         owner_public_key: Bytes,
+        #[serde(default)]
+        creation_id: Option<Identifier>,
+    },
+    ResumeCreate {
+        creation_id: Identifier,
+        group: Identifier,
+        owner_public_key: Bytes,
     },
     Existing,
 }
@@ -36,6 +43,8 @@ struct Metadata {
     owner_public_key: Bytes,
     recipient: Option<Identifier>,
     retired: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    creation_id: Option<Identifier>,
 }
 impl Metadata {
     fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
@@ -90,10 +99,12 @@ impl<K: KeyStore> Bootstrap<K> {
             Mode::Create {
                 group,
                 owner_public_key,
+                creation_id,
             } => {
                 if group.0 == [0; 32]
                     || owner_public_key.0.is_empty()
                     || owner_public_key.0.len() > 1024
+                    || creation_id.is_some_and(|id| id.0 == [0; 32])
                 {
                     return Err(Error::Malformed);
                 }
@@ -106,6 +117,7 @@ impl<K: KeyStore> Bootstrap<K> {
                     owner_public_key,
                     recipient: None,
                     retired: false,
+                    creation_id,
                 };
                 let marker = metadata.encode()?;
                 if !keys.compare_exchange(&name, None, &marker)? {
@@ -119,6 +131,37 @@ impl<K: KeyStore> Bootstrap<K> {
                 metadata.recipient = Some(Identifier(request.id()));
                 if !keys.compare_exchange(&name, Some(reserved.version), &metadata.encode()?)? {
                     return Err(Error::Conflict);
+                }
+            }
+            Mode::ResumeCreate {
+                creation_id,
+                group,
+                owner_public_key,
+            } => {
+                if creation_id.0 == [0; 32]
+                    || group.0 == [0; 32]
+                    || owner_public_key.0.is_empty()
+                    || owner_public_key.0.len() > 1024
+                {
+                    return Err(Error::Malformed);
+                }
+                let reserved = keys.read(&name)?.ok_or(Error::Unauthorized)?;
+                let mut metadata: Metadata =
+                    serde_json::from_slice(&reserved.secret).map_err(|_| Error::State)?;
+                if metadata.version != 1
+                    || metadata.retired
+                    || metadata.creation_id != Some(creation_id)
+                    || metadata.group != group
+                    || metadata.owner_public_key.0 != owner_public_key.0
+                {
+                    return Err(Error::Conflict);
+                }
+                if metadata.recipient.is_none() {
+                    let request = BootstrapRequest::prepare(&mut keys, &kem)?;
+                    metadata.recipient = Some(Identifier(request.id()));
+                    if !keys.compare_exchange(&name, Some(reserved.version), &metadata.encode()?)? {
+                        return Err(Error::Conflict);
+                    }
                 }
             }
             Mode::Existing => {}
