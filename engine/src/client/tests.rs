@@ -1416,30 +1416,46 @@ fn wrap_parallel_cover_preserves_order_proofs_decryption_and_errors() {
     );
 
     let root = directory::cover_root(&state.config.group, &cover).unwrap();
-    let wrappers = state.wrap(&cover, checkpoint, common, &capsule).unwrap();
+    let (seq_wrappers, seq_spawned) = state
+        .wrap_with_workers(&cover, checkpoint, common, &capsule, 1)
+        .unwrap();
+    assert_eq!(seq_spawned, 0);
+    let (wrappers, par_spawned) = state
+        .wrap_with_workers(&cover, checkpoint, common, &capsule, 4)
+        .unwrap();
+    #[cfg(not(target_arch = "wasm32"))]
+    assert!(
+        par_spawned >= 1,
+        "expected parallel wrap to spawn at least one worker thread"
+    );
+    assert_eq!(seq_wrappers.len(), cover.len());
     assert_eq!(wrappers.len(), cover.len());
-    for (i, w) in wrappers.iter().enumerate() {
+    for (i, (w, sw)) in wrappers.iter().zip(seq_wrappers.iter()).enumerate() {
         assert_eq!(w.catalog, cover[i].catalog);
         assert_eq!(w.node, cover[i].node);
         assert_eq!(w.ticket, cover[i].ticket);
         assert_eq!(w.proof.index, i as u64);
-        directory::verify_cover(
-            &state.config.group,
-            &root,
-            cover.len() as u64,
-            &cover[i],
-            &w.proof,
-        )
-        .unwrap();
-        let shared = crypto::decapsulate(&secrets[i], &w.kem).unwrap();
-        let opened = crypto::open_derived(
-            &shared,
-            b"entry wrapper",
-            &w.context(&state.config.group),
-            &w.capsule,
-        )
-        .unwrap();
-        assert_eq!(opened.0, capsule.0);
+        assert_eq!(w.proof.count, sw.proof.count);
+        assert_eq!(w.proof.siblings, sw.proof.siblings);
+        for candidate in [w, sw] {
+            directory::verify_cover(
+                &state.config.group,
+                &root,
+                cover.len() as u64,
+                &cover[i],
+                &candidate.proof,
+            )
+            .unwrap();
+            let shared = crypto::decapsulate(&secrets[i], &candidate.kem).unwrap();
+            let opened = crypto::open_derived(
+                &shared,
+                b"entry wrapper",
+                &candidate.context(&state.config.group),
+                &candidate.capsule,
+            )
+            .unwrap();
+            assert_eq!(opened.0, capsule.0);
+        }
     }
 
     // Error precedence: invalid public key at index 0 returns Error::Crypto even if index 1 is missing.

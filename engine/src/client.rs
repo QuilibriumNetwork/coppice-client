@@ -3493,8 +3493,32 @@ impl State {
         common: Id,
         capsule: &Secret,
     ) -> Result<Vec<Wrapper>> {
+        let max_workers = {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                1
+            }
+        };
+        let (wrappers, _) =
+            self.wrap_with_workers(cover, checkpoint, common, capsule, max_workers)?;
+        Ok(wrappers)
+    }
+    fn wrap_with_workers(
+        &self,
+        cover: &[Cover],
+        checkpoint: Id,
+        common: Id,
+        capsule: &Secret,
+        max_workers: usize,
+    ) -> Result<(Vec<Wrapper>, usize)> {
         if cover.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
         // Pre-resolve every cover target and validate KEM key lengths in index order so
         // missing-target, malformed-key, and cover-limit errors remain deterministic before
@@ -3540,22 +3564,21 @@ impl State {
             Ok(w)
         };
         let wrap_chunk = |chunk: &[(usize, &Cover, &[u8])]| -> Result<Vec<Wrapper>> {
-            let mut out = Vec::with_capacity(chunk.len());
-            for &(index, c, pk) in chunk {
-                out.push(wrap_one(index, c, pk)?);
-            }
-            Ok(out)
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut out = Vec::with_capacity(chunk.len());
+                for &(index, c, pk) in chunk {
+                    out.push(wrap_one(index, c, pk)?);
+                }
+                Ok(out)
+            }))
+            .unwrap_or(Err(Error::State))
         };
 
         #[cfg(not(target_arch = "wasm32"))]
         {
             const MAX_WRAP_WORKERS: usize = 8;
             const WRAP_THREAD_STACK_BYTES: usize = 256 * 1024;
-            let workers = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-                .min(MAX_WRAP_WORKERS)
-                .min(targets.len() / 8);
+            let workers = max_workers.min(MAX_WRAP_WORKERS).min(targets.len() / 8);
             if workers > 1 {
                 let chunk_size = targets.len().div_ceil(workers);
                 let mut chunks = targets.chunks(chunk_size);
@@ -3565,6 +3588,7 @@ impl State {
                     Spawned(std::thread::ScopedJoinHandle<'scope, Result<Vec<Wrapper>>>),
                     Inline(Result<Vec<Wrapper>>),
                 }
+                let mut spawned = 0usize;
                 let chunk_results: Vec<Result<Vec<Wrapper>>> = std::thread::scope(|scope| {
                     let mut slots: Vec<ChunkSlot<'_>> = Vec::with_capacity(rest_chunks.len());
                     for chunk in rest_chunks {
@@ -3573,7 +3597,10 @@ impl State {
                             .stack_size(WRAP_THREAD_STACK_BYTES)
                             .spawn_scoped(scope, move || wrap_chunk(chunk))
                         {
-                            Ok(handle) => slots.push(ChunkSlot::Spawned(handle)),
+                            Ok(handle) => {
+                                spawned += 1;
+                                slots.push(ChunkSlot::Spawned(handle));
+                            }
                             Err(_) => slots.push(ChunkSlot::Inline(wrap_chunk(chunk))),
                         }
                     }
@@ -3592,11 +3619,13 @@ impl State {
                 for part in chunk_results {
                     wrappers.extend(part?);
                 }
-                return Ok(wrappers);
+                return Ok((wrappers, spawned));
             }
         }
+        #[cfg(target_arch = "wasm32")]
+        let _ = max_workers;
 
-        wrap_chunk(&targets)
+        Ok((wrap_chunk(&targets)?, 0))
     }
     fn process(&mut self, r: &Record) -> Result<Vec<Event>> {
         if [3, 4, 5, 7, 12, 16, roster::REFERENCE].contains(&r.kind)
