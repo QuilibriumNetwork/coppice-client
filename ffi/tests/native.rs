@@ -3271,3 +3271,162 @@ fn group_documents_bind_the_original_authority_and_every_commitment_field() {
     close(other);
     close(owner);
 }
+
+#[test]
+fn ffi_resume_create_recovers_every_interrupted_store_and_preflights_limits() {
+    let _serial = SERIAL.lock().unwrap();
+    let f = Fixture::new();
+
+    // 1. UPSTREAM-L01: Endpoint::open(Create) rejects oversized message_bytes (1 MiB + 1)
+    //    BEFORE writing any KeyStore metadata or SQLite DB!
+    let mut big_limits = Limits::default();
+    big_limits.message_bytes = 1024 * 1024 + 1;
+    let big_cfg = GroupConfig::new(f.owner.lock().unwrap().public_key(), big_limits).unwrap();
+    let mut bad_ep = f.create(0, json!({"kind":"group"}));
+    bad_ep["mode"]["bootstrap"] = json!(hex::encode(big_cfg.to_secret_bytes().unwrap().as_slice()));
+    assert_ne!(f.open(bad_ep).1, 0);
+    assert!(f.keys.read("native-0/endpoint-v1").unwrap().is_none());
+    assert!(!f.path.join("0.sqlite").exists());
+
+    // 2. Bootstrap::open(Create + ResumeCreate) across faults before/after KEM write!
+    let owner_pk = hex::encode(f.owner.lock().unwrap().public_key());
+    let group_hex = hex::encode(f.config.group_id());
+    for (i, suffix, after) in [
+        (0, "bootstrap-v1", true),
+        (1, "bootstrap-kem", false),
+        (2, "bootstrap-kem", true),
+    ] {
+        let ns = format!("bs-resumable-{i}");
+        let cid = format!("{:02x}", i + 0x10).repeat(32);
+        let wrong_cid = "ff".repeat(32);
+        let mk_bs = |mode: Value| {
+            let spec = json!({
+                "version": 1,
+                "path": f.path.join(format!("{ns}.lease")),
+                "namespace": ns,
+                "mode": mode
+            });
+            let bytes = serde_json::to_vec(&spec).unwrap();
+            let (keys, _) = f.callbacks();
+            let mut h = 0u64;
+            let (st, val) = response(unsafe {
+                coppice_mobile_bootstrap_open(bytes.as_ptr(), bytes.len(), &keys, &mut h)
+            });
+            (h, st, val)
+        };
+        *f.control.fail_cas.lock().unwrap() = Some((format!("{ns}/{suffix}"), after));
+        assert_ne!(
+            mk_bs(json!({"kind":"create","group":group_hex,"owner_public_key":owner_pk,"creation_id":cid})).1,
+            0
+        );
+        // Existing & wrong creation_id MUST fail closed!
+        assert_ne!(mk_bs(json!({"kind":"existing"})).1, 0);
+        assert_ne!(
+            mk_bs(json!({"kind":"resume_create","creation_id":wrong_cid,"group":group_hex,"owner_public_key":owner_pk})).1,
+            0
+        );
+        // Matching ResumeCreate recovers cleanly and preserves any already-committed KEM!
+        let (h, st, res) = mk_bs(json!({"kind":"resume_create","creation_id":cid,"group":group_hex,"owner_public_key":owner_pk}));
+        assert_eq!(st, 0, "bootstrap resume {i} failed: {res}");
+        let req1 = ok(h, json!({"op":"status"}))["request"].clone();
+        close(h);
+        // Idempotent lost-reply retry of ResumeCreate returns exact same recipient!
+        let (h2, st2, _) = mk_bs(json!({"kind":"resume_create","creation_id":cid,"group":group_hex,"owner_public_key":owner_pk}));
+        assert_eq!(st2, 0);
+        assert_eq!(ok(h2, json!({"op":"status"}))["request"], req1);
+        close(h2);
+    }
+
+    // 3. Account::open(Create + ResumeCreate) across faults before/after credential write!
+    let seed = "55".repeat(64);
+    let deployment = "33".repeat(32);
+    for (i, suffix, after) in [
+        (0, "account-v1", true),
+        (1, "account-device", false),
+        (2, "account-device", true),
+    ] {
+        let ns = format!("acct-resumable-{i}");
+        let cid = format!("{:02x}", i + 0x20).repeat(32);
+        let mk_acct = |mode: Value| {
+            f.open_account(json!({
+                "version": 1,
+                "path": f.path.join(format!("{ns}.lease")),
+                "namespace": ns,
+                "application": "haydn.resume.test",
+                "deployment": deployment,
+                "mode": mode
+            }))
+        };
+        *f.control.fail_cas.lock().unwrap() = Some((format!("{ns}/{suffix}"), after));
+        assert_ne!(mk_acct(json!({"kind":"create","seed":seed,"creation_id":cid})).1, 0);
+        let (h, st, info) = mk_acct(json!({"kind":"resume_create","creation_id":cid,"seed":seed}));
+        assert_eq!(st, 0, "account resume {i} failed: {info}");
+        let dev1 = ok(h, json!({"op":"status"}))["device_id"].clone();
+        close(h);
+        let (h2, st2, _) = mk_acct(json!({"kind":"resume_create","creation_id":cid,"seed":seed}));
+        assert_eq!(st2, 0);
+        assert_eq!(ok(h2, json!({"op":"status"}))["device_id"], dev1);
+        close(h2);
+    }
+
+    // 4. Endpoint::open(Create + ResumeCreate) across faults on pin/messages/anchor!
+    let acct_a = "aa".repeat(32);
+    let acct_b = "bb".repeat(32);
+    let direct_aud = json!({
+        "kind": "direct",
+        "application": "haydn.resume.test",
+        "deployment": deployment,
+        "accounts": [acct_a, acct_b]
+    });
+    for (idx, suffix, after) in [
+        (1, "endpoint-v1", true),
+        (2, "messages", false),
+        (3, "anchor", false),
+        (4, "anchor", true),
+    ] {
+        let cid = format!("{:02x}", idx + 0x40).repeat(32);
+        let mut create_spec = f.create(idx, direct_aud.clone());
+        create_spec["mode"]["creation_id"] = json!(cid);
+        *f.control.fail_cas.lock().unwrap() = Some((format!("native-{idx}/{suffix}"), after));
+        assert_ne!(f.open(create_spec.clone()).1, 0);
+        // Existing MUST fail closed while initializing!
+        assert_ne!(f.open(f.spec(idx, json!({"kind":"existing"}))).1, 0);
+        let mut resume_spec = create_spec;
+        resume_spec["mode"]["kind"] = json!("resume_create");
+        let (h, st, res) = f.open(resume_spec.clone());
+        assert_eq!(st, 0, "endpoint resume {idx} failed: {res}");
+        let mem1 = member(h);
+        close(h);
+        // Idempotent lost-reply retry of ResumeCreate opens the exact same device!
+        let (h2, st2, _) = f.open(resume_spec);
+        assert_eq!(st2, 0);
+        assert_eq!(member(h2), mem1);
+        close(h2);
+    }
+
+    // 5. RecordStore::open(Create + ResumeCreate) across fault on messages/anchor!
+    let ctx_hex = "77".repeat(32);
+    let rec_cid = "88".repeat(32);
+    let mk_rec = |mode: Value| {
+        let spec = json!({
+            "version": 1,
+            "path": f.path.join("rec-resumable.sqlite"),
+            "namespace": "rec-resumable",
+            "context": ctx_hex,
+            "mode": mode
+        });
+        let bytes = serde_json::to_vec(&spec).unwrap();
+        let (keys, _) = f.callbacks();
+        let mut h = 0u64;
+        let (st, val) = response(unsafe {
+            coppice_mobile_records_open(bytes.as_ptr(), bytes.len(), &keys, &mut h)
+        });
+        (h, st, val)
+    };
+    *f.control.fail_cas.lock().unwrap() = Some(("rec-resumable/anchor".into(), false));
+    assert_ne!(mk_rec(json!({"kind":"create","creation_id":rec_cid})).1, 0);
+    assert_ne!(mk_rec(json!({"kind":"existing"})).1, 0);
+    let (rh, rst, rres) = mk_rec(json!({"kind":"resume_create","creation_id":rec_cid}));
+    assert_eq!(rst, 0, "records resume failed: {rres}");
+    close(rh);
+}

@@ -29,7 +29,15 @@ pub struct Open {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Mode {
-    Create { seed: Bytes },
+    Create {
+        seed: Bytes,
+        #[serde(default)]
+        creation_id: Option<Identifier>,
+    },
+    ResumeCreate {
+        creation_id: Identifier,
+        seed: Bytes,
+    },
     Existing { account: Identifier },
 }
 #[derive(Serialize, Deserialize)]
@@ -45,6 +53,8 @@ struct Metadata {
     retired: bool,
     #[serde(default)]
     introductions: introductions::Setup,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    creation_id: Option<Identifier>,
 }
 impl Metadata {
     fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
@@ -154,7 +164,10 @@ impl<K: KeyStore> Account<K> {
         let name = format!("{}/account-v1", spec.namespace);
         let credential = format!("{}/account-device", spec.namespace);
         let account = match spec.mode {
-            Mode::Create { seed } => {
+            Mode::Create { seed, creation_id } => {
+                if creation_id.is_some_and(|id| id.0 == [0; 32]) {
+                    return Err(Error::Malformed);
+                }
                 if keys.read(&name)?.is_some() || keys.read(&credential)?.is_some() {
                     return Err(Error::Conflict);
                 }
@@ -166,10 +179,15 @@ impl<K: KeyStore> Account<K> {
                     deployment: spec.deployment,
                     account: Identifier(root.account_id()),
                     public_key: Bytes(Zeroizing::new(root.public_key().to_vec())),
-                    device: Identifier(device.authorization().id()),
+                    device: if creation_id.is_some() {
+                        Identifier([0; 32])
+                    } else {
+                        Identifier(device.authorization().id())
+                    },
                     ready: false,
                     retired: false,
                     introductions: introductions::Setup::Absent,
+                    creation_id,
                 };
                 let marker = metadata.encode()?;
                 if !keys.compare_exchange(&name, None, &marker)? {
@@ -182,9 +200,52 @@ impl<K: KeyStore> Account<K> {
                 if !keys.compare_exchange(&credential, None, &device.protected_bytes())? {
                     return Err(Error::Conflict);
                 }
+                metadata.device = Identifier(device.authorization().id());
                 metadata.ready = true;
                 if !keys.compare_exchange(&name, Some(reserved.version), &metadata.encode()?)? {
                     return Err(Error::Conflict);
+                }
+                root.account_id()
+            }
+            Mode::ResumeCreate { creation_id, seed } => {
+                if creation_id.0 == [0; 32] {
+                    return Err(Error::Malformed);
+                }
+                let root = root(&spec.application, &seed)?;
+                let reserved = keys.read(&name)?.ok_or(Error::Unauthorized)?;
+                let mut metadata: Metadata =
+                    serde_json::from_slice(&reserved.secret).map_err(|_| Error::State)?;
+                if metadata.version != 1
+                    || metadata.retired
+                    || metadata.creation_id != Some(creation_id)
+                    || metadata.application != spec.application
+                    || metadata.deployment != spec.deployment
+                    || metadata.account != Identifier(root.account_id())
+                    || metadata.public_key.0.as_slice() != root.public_key()
+                {
+                    return Err(Error::Conflict);
+                }
+                if !metadata.ready {
+                    let device = match keys.read(&credential)? {
+                        Some(saved) => DeviceAccount::from_protected_bytes(
+                            &spec.application,
+                            spec.deployment.0,
+                            root.account_id(),
+                            &saved.secret,
+                        )?,
+                        None => {
+                            let created = DeviceAccount::create(&root, spec.deployment.0)?;
+                            if !keys.compare_exchange(&credential, None, &created.protected_bytes())? {
+                                return Err(Error::Conflict);
+                            }
+                            created
+                        }
+                    };
+                    metadata.device = Identifier(device.authorization().id());
+                    metadata.ready = true;
+                    if !keys.compare_exchange(&name, Some(reserved.version), &metadata.encode()?)? {
+                        return Err(Error::Conflict);
+                    }
                 }
                 root.account_id()
             }
