@@ -3496,8 +3496,9 @@ impl State {
         if cover.is_empty() {
             return Ok(Vec::new());
         }
-        // Pre-resolve every cover target up front so missing catalog/node/ticket errors
-        // remain deterministic before any parallel KEM work begins.
+        // Pre-resolve every cover target and validate KEM key lengths in index order so
+        // missing-target, malformed-key, and cover-limit errors remain deterministic before
+        // any parallel KEM work begins.
         let mut targets: Vec<(usize, &Cover, &[u8])> = Vec::with_capacity(cover.len());
         for (index, c) in cover.iter().enumerate() {
             let n = self
@@ -3510,6 +3511,12 @@ impl State {
                 .iter()
                 .find(|t| t.id == c.ticket)
                 .ok_or(Error::State)?;
+            if ticket.pk.len() != 930 {
+                return Err(Error::Crypto);
+            }
+            if index == 0 && cover.len() > 4096 {
+                return Err(Error::Limit);
+            }
             targets.push((index, c, ticket.pk.as_slice()));
         }
         // Build the cover Merkle tree once (O(C)) instead of rebuilding it on every wrapper (O(C^2)).
@@ -3528,40 +3535,58 @@ impl State {
                 capsule: Vec::new(),
                 proof: tree.proof(index)?,
             };
-            w.capsule = crypto::seal_derived(
-                &shared,
-                b"entry wrapper",
-                &w.context(group),
-                &capsule.0,
-            )?;
+            w.capsule =
+                crypto::seal_derived(&shared, b"entry wrapper", &w.context(group), &capsule.0)?;
             Ok(w)
+        };
+        let wrap_chunk = |chunk: &[(usize, &Cover, &[u8])]| -> Result<Vec<Wrapper>> {
+            let mut out = Vec::with_capacity(chunk.len());
+            for &(index, c, pk) in chunk {
+                out.push(wrap_one(index, c, pk)?);
+            }
+            Ok(out)
         };
 
         #[cfg(not(target_arch = "wasm32"))]
         {
+            const MAX_WRAP_WORKERS: usize = 8;
+            const WRAP_THREAD_STACK_BYTES: usize = 256 * 1024;
             let workers = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(1)
+                .min(MAX_WRAP_WORKERS)
                 .min(targets.len() / 8);
             if workers > 1 {
                 let chunk_size = targets.len().div_ceil(workers);
+                let mut chunks = targets.chunks(chunk_size);
+                let first_chunk = chunks.next().unwrap_or(&[]);
+                let rest_chunks: Vec<&[(usize, &Cover, &[u8])]> = chunks.collect();
+                enum ChunkSlot<'scope> {
+                    Spawned(std::thread::ScopedJoinHandle<'scope, Result<Vec<Wrapper>>>),
+                    Inline(Result<Vec<Wrapper>>),
+                }
                 let chunk_results: Vec<Result<Vec<Wrapper>>> = std::thread::scope(|scope| {
-                    let handles: Vec<_> = targets
-                        .chunks(chunk_size)
-                        .map(|chunk| {
-                            scope.spawn(move || {
-                                let mut out = Vec::with_capacity(chunk.len());
-                                for &(index, c, pk) in chunk {
-                                    out.push(wrap_one(index, c, pk)?);
-                                }
-                                Ok(out)
-                            })
-                        })
-                        .collect();
-                    handles
-                        .into_iter()
-                        .map(|h| h.join().unwrap_or(Err(Error::State)))
-                        .collect()
+                    let mut slots: Vec<ChunkSlot<'_>> = Vec::with_capacity(rest_chunks.len());
+                    for chunk in rest_chunks {
+                        match std::thread::Builder::new()
+                            .name("coppice-wrap".to_string())
+                            .stack_size(WRAP_THREAD_STACK_BYTES)
+                            .spawn_scoped(scope, move || wrap_chunk(chunk))
+                        {
+                            Ok(handle) => slots.push(ChunkSlot::Spawned(handle)),
+                            Err(_) => slots.push(ChunkSlot::Inline(wrap_chunk(chunk))),
+                        }
+                    }
+                    let mut out = Vec::with_capacity(slots.len() + 1);
+                    out.push(wrap_chunk(first_chunk));
+                    for slot in slots {
+                        let res = match slot {
+                            ChunkSlot::Spawned(h) => h.join().unwrap_or(Err(Error::State)),
+                            ChunkSlot::Inline(r) => r,
+                        };
+                        out.push(res);
+                    }
+                    out
                 });
                 let mut wrappers = Vec::with_capacity(targets.len());
                 for part in chunk_results {
@@ -3571,11 +3596,7 @@ impl State {
             }
         }
 
-        let mut wrappers = Vec::with_capacity(targets.len());
-        for (index, c, pk) in targets {
-            wrappers.push(wrap_one(index, c, pk)?);
-        }
-        Ok(wrappers)
+        wrap_chunk(&targets)
     }
     fn process(&mut self, r: &Record) -> Result<Vec<Event>> {
         if [3, 4, 5, 7, 12, 16, roster::REFERENCE].contains(&r.kind)

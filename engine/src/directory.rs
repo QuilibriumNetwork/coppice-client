@@ -691,11 +691,29 @@ mod tests {
             assert!(verify_cover(&group, &root, 7, &selected, &proof).is_err());
         }
     }
+    fn reference_cover_proof(group: &Id, entries: &[Cover], index: usize) -> Result<Proof> {
+        if index >= entries.len() {
+            return Err(Error::Malformed);
+        }
+        let levels = cover_levels(group, entries)?;
+        let mut i = index;
+        let mut siblings = Vec::new();
+        for level in levels.iter().take(levels.len() - 1) {
+            siblings.push(level[i ^ 1]);
+            i >>= 1;
+        }
+        Ok(Proof {
+            index: index as u64,
+            count: entries.len() as u64,
+            siblings,
+        })
+    }
     #[test]
-    fn cover_tree_matches_cover_proof_byte_for_byte_across_sizes() {
+    fn cover_tree_matches_reference_proof_byte_for_byte_and_enforces_bounds() {
         let group = [9; 32];
-        for count in [1usize, 2, 7, 16, 65, 258] {
-            let cover: Vec<_> = (0..count)
+        assert!(matches!(CoverTree::build(&group, &[]), Err(Error::Limit)));
+        let make_cover = |count: usize| -> Vec<Cover> {
+            (0..count)
                 .map(|i| {
                     let b = (i as u32).to_be_bytes();
                     let mut node = [0u8; 32];
@@ -708,11 +726,19 @@ mod tests {
                         ticket,
                     }
                 })
-                .collect();
+                .collect()
+        };
+        assert!(matches!(
+            CoverTree::build(&group, &make_cover(4097)),
+            Err(Error::Limit)
+        ));
+        for count in [1usize, 2, 7, 16, 65, 258, 4096] {
+            let cover = make_cover(count);
             let tree = CoverTree::build(&group, &cover).unwrap();
-            let root = cover_root(&group, &cover).unwrap();
-            assert_eq!(tree.root(), root);
-            // Verify every index for small counts and sampled indices (start, middle, end) for large counts.
+            let ref_levels = cover_levels(&group, &cover).unwrap();
+            let ref_root = ref_levels.last().unwrap()[0];
+            assert_eq!(tree.root(), ref_root);
+            assert_eq!(cover_root(&group, &cover).unwrap(), ref_root);
             let sample: Vec<usize> = if count <= 65 {
                 (0..count).collect()
             } else {
@@ -720,13 +746,13 @@ mod tests {
             };
             for i in sample {
                 let p_tree = tree.proof(i).unwrap();
-                let p_single = cover_proof(&group, &cover, i).unwrap();
-                assert_eq!(p_tree.index, p_single.index);
-                assert_eq!(p_tree.count, p_single.count);
-                assert_eq!(p_tree.siblings, p_single.siblings);
-                verify_cover(&group, &root, count as u64, &cover[i], &p_tree).unwrap();
+                let p_ref = reference_cover_proof(&group, &cover, i).unwrap();
+                assert_eq!(p_tree.index, p_ref.index);
+                assert_eq!(p_tree.count, p_ref.count);
+                assert_eq!(p_tree.siblings, p_ref.siblings);
+                verify_cover(&group, &ref_root, count as u64, &cover[i], &p_tree).unwrap();
             }
-            assert!(tree.proof(count).is_err());
+            assert!(matches!(tree.proof(count), Err(Error::Malformed)));
         }
     }
 }

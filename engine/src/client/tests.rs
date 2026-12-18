@@ -1352,3 +1352,111 @@ fn version_seven_migration_keeps_partial_imports_and_defaults_legacy_retention_c
     assert!(upgraded.archives.values().all(|c| c.retention == 0));
     assert_eq!(client.history_progress(grant).unwrap().read, 0);
 }
+
+#[test]
+fn wrap_parallel_cover_preserves_order_proofs_decryption_and_errors() {
+    let (client, _, out) = pending_genesis(MemoryStore::default());
+    let mut client = client;
+    install(&mut client, &out);
+    let (_, mut state) = client.load().unwrap();
+
+    // Empty cover returns an empty wrapper list without error.
+    let checkpoint = [0x11; 32];
+    let common = [0x22; 32];
+    let capsule = Secret(vec![0x5Au8; 64]);
+    assert!(state
+        .wrap(&[], checkpoint, common, &capsule)
+        .unwrap()
+        .is_empty());
+
+    // Build 36 distinct cover targets (exceeds parallel threshold of 16 so multi-thread wrap runs).
+    let catalog_id = [0x33; 32];
+    let mut nodes = Vec::with_capacity(36);
+    let mut cover = Vec::with_capacity(36);
+    let mut secrets = Vec::with_capacity(36);
+    for i in 0..36usize {
+        let (pk, sk) = crypto::kem_keypair();
+        let mut node_id = [0u8; 32];
+        node_id[..4].copy_from_slice(&(i as u32).to_be_bytes());
+        let mut ticket_id = [0x80u8; 32];
+        ticket_id[..4].copy_from_slice(&(i as u32).to_be_bytes());
+        nodes.push(Node {
+            id: node_id,
+            audience: vec![state.identity.id],
+            producer: state.identity.id,
+            purpose: 0,
+            nonce: [i as u8; 32],
+            tickets: vec![Ticket {
+                id: ticket_id,
+                index: i as u64,
+                pk,
+            }],
+        });
+        cover.push(Cover {
+            catalog: catalog_id,
+            node: node_id,
+            ticket: ticket_id,
+        });
+        secrets.push(sk);
+    }
+    state.catalogs.insert(
+        catalog_id,
+        CatalogState {
+            catalog: Catalog {
+                group: state.config.group,
+                generation: [0x44; 32],
+                publisher: state.identity.id,
+                members: Vec::new(),
+                nodes,
+            }
+            .into(),
+            approval: Vec::new(),
+            ready: Default::default(),
+        },
+    );
+
+    let root = directory::cover_root(&state.config.group, &cover).unwrap();
+    let wrappers = state.wrap(&cover, checkpoint, common, &capsule).unwrap();
+    assert_eq!(wrappers.len(), cover.len());
+    for (i, w) in wrappers.iter().enumerate() {
+        assert_eq!(w.catalog, cover[i].catalog);
+        assert_eq!(w.node, cover[i].node);
+        assert_eq!(w.ticket, cover[i].ticket);
+        assert_eq!(w.proof.index, i as u64);
+        directory::verify_cover(
+            &state.config.group,
+            &root,
+            cover.len() as u64,
+            &cover[i],
+            &w.proof,
+        )
+        .unwrap();
+        let shared = crypto::decapsulate(&secrets[i], &w.kem).unwrap();
+        let opened = crypto::open_derived(
+            &shared,
+            b"entry wrapper",
+            &w.context(&state.config.group),
+            &w.capsule,
+        )
+        .unwrap();
+        assert_eq!(opened.0, capsule.0);
+    }
+
+    // Error precedence: invalid public key at index 0 returns Error::Crypto even if index 1 is missing.
+    let mut bad_state = state.clone();
+    let mut bad_catalog = (*bad_state.catalogs.get(&catalog_id).unwrap().catalog).clone();
+    bad_catalog.nodes[0].tickets[0].pk = vec![0u8; 10];
+    bad_state.catalogs.get_mut(&catalog_id).unwrap().catalog = bad_catalog.into();
+    let mut bad_cover = cover.clone();
+    bad_cover[1].ticket = [0xFF; 32];
+    assert!(matches!(
+        bad_state.wrap(&bad_cover, checkpoint, common, &capsule),
+        Err(Error::Crypto)
+    ));
+
+    // Missing ticket returns Error::State.
+    assert!(matches!(
+        state.wrap(&bad_cover, checkpoint, common, &capsule),
+        Err(Error::State)
+    ));
+}
