@@ -303,6 +303,14 @@ pub enum Command {
     LiveMessage {
         id: Identifier,
     },
+    PurgeMessage {
+        id: Identifier,
+        #[serde(default)]
+        historical: bool,
+    },
+    PurgeMessagesThrough {
+        through: i64,
+    },
     Sync,
     Poll,
     PollDelivery,
@@ -1154,6 +1162,14 @@ impl<K: KeyStore, T: Transport, A: MembershipService> Endpoint<K, T, A> {
             Command::LiveMessage { id } => {
                 json!({"message":self.driver.client().storage().live_message(id.0)?
                 .map(|(cursor, message)| message_row(cursor, message))})
+            }
+            Command::PurgeMessage { id, historical } => {
+                let purged = self.driver.client_mut().purge_message(id.0, historical)?;
+                json!({"purged": purged})
+            }
+            Command::PurgeMessagesThrough { through } => {
+                let purged = self.driver.client_mut().purge_messages_through(through)?;
+                json!({"purged": purged})
             }
             Command::Sync => report(self.driver.sync()?),
             Command::Poll => report(self.driver.poll()?),

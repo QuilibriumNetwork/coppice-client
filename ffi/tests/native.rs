@@ -3271,3 +3271,81 @@ fn group_documents_bind_the_original_authority_and_every_commitment_field() {
     close(other);
     close(owner);
 }
+
+#[test]
+fn ffi_purge_message_and_through_preserve_cursors_and_protocol_state() {
+    let _serial = SERIAL.lock().unwrap();
+    let f = Fixture::new();
+    let a = f.opened(f.create(0, json!({"kind":"group"})));
+    let b = f.opened(f.create(1, json!({"kind":"group"})));
+    let clients = [a, b];
+    let ids: Vec<String> = clients.iter().map(|h| member(*h)).collect();
+    let plan = ok(a, json!({"op":"plan_inventory","members":ids}));
+    for producer in &ids {
+        for publisher in plan["publishers"].as_array().unwrap() {
+            let p_idx = ids
+                .iter()
+                .position(|m| m == publisher.as_str().unwrap())
+                .unwrap();
+            let offers: Vec<_> = clients.iter().map(|h| offer(*h)).collect();
+            let prov = ok(
+                clients[p_idx],
+                json!({
+                    "op":"provision_inventory",
+                    "plan":plan["plan"],
+                    "offers":offers,
+                    "producer":producer,
+                    "tickets":4
+                }),
+            );
+            for item in prov["deliveries"].as_array().unwrap() {
+                let r_idx = ids
+                    .iter()
+                    .position(|m| m == item["recipient"].as_str().unwrap())
+                    .unwrap();
+                ok(
+                    clients[r_idx],
+                    json!({"op":"accept_inventory","requests":[item["request"]]}),
+                );
+            }
+            for h in clients {
+                ok(h, json!({"op":"poll"}));
+            }
+        }
+    }
+    ok(a, json!({"op":"change_members","members":ids,"policy":{"kind":"none"}}));
+    ok(b, json!({"op":"sync"}));
+
+    let s1 = ok(a, json!({"op":"send","sequence":1,"bytes":hex::encode(b"secret-1")}));
+    let id1 = s1["operation"]["message_id"].as_str().unwrap().to_string();
+    let s2 = ok(a, json!({"op":"send","sequence":2,"bytes":hex::encode(b"secret-2")}));
+    let id2 = s2["operation"]["message_id"].as_str().unwrap().to_string();
+    ok(b, json!({"op":"poll"}));
+
+    let page = ok(b, json!({"op":"messages","after":0,"limit":16}));
+    assert_eq!(page["messages"].as_array().unwrap().len(), 2);
+    let cursor1 = page["after"].as_i64().unwrap();
+
+    // Purge single message via FFI
+    assert_eq!(ok(b, json!({"op":"purge_message","id":id1,"historical":false}))["purged"], true);
+    assert_eq!(ok(b, json!({"op":"purge_message","id":id1,"historical":false}))["purged"], false);
+    assert!(ok(b, json!({"op":"live_message","id":id1}))["message"].is_null());
+    assert!(!ok(b, json!({"op":"live_message","id":id2}))["message"].is_null());
+
+    // Purge remaining through cursor1
+    assert_eq!(ok(b, json!({"op":"purge_messages_through","through":cursor1}))["purged"], 1);
+    assert!(ok(b, json!({"op":"messages","after":0,"limit":16}))["messages"].as_array().unwrap().is_empty());
+
+    // Send a third message -> must arrive with cursor > cursor1!
+    let s3 = ok(a, json!({"op":"send","sequence":3,"bytes":hex::encode(b"after-purge-3")}));
+    let id3 = s3["operation"]["message_id"].as_str().unwrap().to_string();
+    ok(b, json!({"op":"poll"}));
+    let page2 = ok(b, json!({"op":"messages","after":cursor1,"limit":16}));
+    let msgs2 = page2["messages"].as_array().unwrap();
+    assert_eq!(msgs2.len(), 1);
+    assert_eq!(msgs2[0]["id"], id3);
+    assert!(page2["after"].as_i64().unwrap() > cursor1);
+
+    close(b);
+    close(a);
+}

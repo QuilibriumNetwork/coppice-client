@@ -119,6 +119,16 @@ pub trait Store {
         next: Snapshot,
         messages: &[ReceivedMessage<'_>],
     ) -> Result<()>;
+    /// Permanently delete one locally retained application message `(id, historical)` without
+    /// altering protocol snapshots, replay markers, ratchet state, or pagination cursor monotonicity.
+    fn purge_message(&mut self, _id: Id, _historical: bool) -> Result<bool> {
+        Err(Error::State)
+    }
+    /// Permanently delete locally retained application messages with cursor `<= through` without
+    /// altering protocol snapshots, replay markers, ratchet state, or pagination cursor monotonicity.
+    fn purge_messages_through(&mut self, _through: i64) -> Result<u64> {
+        Err(Error::State)
+    }
 }
 /// Volatile key and plaintext-message store for tests/examples. No disk durability or rollback
 /// protection. Its application message copies are outside live cryptographic erasure guarantees.
@@ -183,6 +193,20 @@ impl Store for MemoryStore {
         ));
         self.state = Some(next);
         Ok(())
+    }
+    fn purge_message(&mut self, id: Id, historical: bool) -> Result<bool> {
+        let before = self.messages.len();
+        self.messages
+            .retain(|m| !(m.id == id && m.historical == historical));
+        Ok(self.messages.len() != before)
+    }
+    fn purge_messages_through(&mut self, through: i64) -> Result<u64> {
+        if through <= 0 {
+            return Err(Error::Limit);
+        }
+        let n = (through as usize).min(self.messages.len());
+        self.messages.drain(..n);
+        Ok(n as u64)
     }
 }
 
