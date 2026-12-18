@@ -77,6 +77,9 @@ pub unsafe extern "C" fn coppice_start(
     directory: *const u8,
     directory_len: usize,
 ) -> i32 {
+    if key.is_null() || key_len != 32 || directory.is_null() || directory_len == 0 || directory_len > 256 {
+        return 4;
+    }
     let key = unsafe { std::slice::from_raw_parts_mut(key, key_len) };
     let data_key: Option<Zeroizing<[u8; 32]>> = (*key).try_into().ok().map(Zeroizing::new);
     key.zeroize();
