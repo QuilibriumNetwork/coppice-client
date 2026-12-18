@@ -30,6 +30,7 @@ pub struct Open {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Mode {
     Create { seed: Bytes },
+    CreateDevice { public_key: Bytes },
     Existing { account: Identifier },
 }
 #[derive(Serialize, Deserialize)]
@@ -187,6 +188,44 @@ impl<K: KeyStore> Account<K> {
                     return Err(Error::Conflict);
                 }
                 root.account_id()
+            }
+            Mode::CreateDevice { public_key } => {
+                if keys.read(&name)?.is_some() || keys.read(&credential)?.is_some() {
+                    return Err(Error::Conflict);
+                }
+                let account_id = coppice_client::identity::account_id_from_public_key(
+                    &spec.application,
+                    &public_key.0,
+                )?;
+                let device =
+                    DeviceAccount::create_for_account(&spec.application, spec.deployment.0, account_id)?;
+                let mut metadata = Metadata {
+                    version: 1,
+                    application: spec.application.clone(),
+                    deployment: spec.deployment,
+                    account: Identifier(account_id),
+                    public_key,
+                    device: Identifier(device.authorization().id()),
+                    ready: false,
+                    retired: false,
+                    introductions: introductions::Setup::Absent,
+                };
+                let marker = metadata.encode()?;
+                if !keys.compare_exchange(&name, None, &marker)? {
+                    return Err(Error::Conflict);
+                }
+                let reserved = keys.read(&name)?.ok_or(Error::State)?;
+                if reserved.secret.as_slice() != marker.as_slice() {
+                    return Err(Error::Conflict);
+                }
+                if !keys.compare_exchange(&credential, None, &device.protected_bytes())? {
+                    return Err(Error::Conflict);
+                }
+                metadata.ready = true;
+                if !keys.compare_exchange(&name, Some(reserved.version), &metadata.encode()?)? {
+                    return Err(Error::Conflict);
+                }
+                account_id
             }
             Mode::Existing { account } => account.0,
         };

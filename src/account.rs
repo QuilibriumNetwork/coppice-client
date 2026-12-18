@@ -25,13 +25,20 @@ impl DeviceAccount {
     /// Explicit new-device enrollment. Restoring a seed calls this with fresh entropy;
     /// reopening an existing installation must call `from_protected_bytes` instead.
     pub fn create(root: &AccountIdentity, deployment: Id) -> Result<Self> {
-        if deployment == [0; 32] {
+        Self::create_for_account(root.application(), deployment, root.account_id())
+    }
+    /// Seed-free secondary-device creation bound to an existing account identifier.
+    /// The generated device remains unpinned (revision 0) and fails closed on every signing
+    /// operation until it observes a root-signed `AccountStatement` authorizing its public key.
+    pub fn create_for_account(application: &str, deployment: Id, account: Id) -> Result<Self> {
+        crate::identity::validate_domain(application)?;
+        if deployment == [0; 32] || account == [0; 32] {
             return Err(Error::Malformed);
         }
         Ok(Self {
-            application: root.application().into(),
+            application: application.into(),
             deployment,
-            account: root.account_id(),
+            account,
             revision: 0,
             digest: [0; 32],
             device: DeviceIdentity::generate()?,

@@ -72,6 +72,20 @@ fn hash(label: &[u8], parts: &[&[u8]]) -> Id {
     h.finalize_xof().read(&mut out);
     out
 }
+pub(crate) fn validate_domain(application: &str) -> Result<()> {
+    domain(application)
+}
+
+/// Derive the canonical account identifier from an application domain and root Falcon public key
+/// without requiring the account seed or private key.
+pub fn account_id_from_public_key(application: &str, public_key: &[u8]) -> Result<Id> {
+    domain(application)?;
+    if public_key.len() != 897 || public_key[0] != 9 {
+        return Err(Error::Malformed);
+    }
+    Ok(account_id(application, public_key))
+}
+
 fn domain(application: &str) -> Result<()> {
     if application.is_empty()
         || application.len() > 64
