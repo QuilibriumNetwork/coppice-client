@@ -1428,6 +1428,8 @@ fn wrap_parallel_cover_preserves_order_proofs_decryption_and_errors() {
         par_spawned >= 1,
         "expected parallel wrap to spawn at least one worker thread"
     );
+    #[cfg(target_arch = "wasm32")]
+    assert_eq!(par_spawned, 0);
     assert_eq!(seq_wrappers.len(), cover.len());
     assert_eq!(wrappers.len(), cover.len());
     for (i, (w, sw)) in wrappers.iter().zip(seq_wrappers.iter()).enumerate() {
