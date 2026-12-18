@@ -2124,6 +2124,27 @@ fn managed_enrollment_resumes_first_writes_and_retains_witnessed_revocations() {
 }
 
 #[test]
+fn managed_create_refuses_a_creation_id_it_cannot_resume() {
+    let _serial = SERIAL.lock().unwrap();
+    let f = Fixture::new();
+    let scope =
+        json!({"kind":"managed_group","application":"native.test","deployment":"01".repeat(32)});
+    let managed = |creation_id: Option<String>| {
+        let mut spec = f.create(1, scope.clone());
+        spec["sync_before_send"] = json!(false);
+        if let Some(id) = creation_id {
+            spec["mode"]["creation_id"] = json!(id);
+        }
+        spec
+    };
+    // Accepting the id and ignoring it would promise a resumable create that does not exist.
+    assert_ne!(f.open(managed(Some("41".repeat(32)))).1, 0);
+    assert_ne!(f.open(managed(Some("00".repeat(32)))).1, 0);
+    // The refusal wrote nothing: the same slot still creates normally without an id.
+    close(f.opened(managed(None)));
+}
+
+#[test]
 fn managed_group_reopens_three_members_and_excludes_an_offline_guest_from_new_ciphertext() {
     let _serial = SERIAL.lock().unwrap();
     let mut f = Fixture::new();

@@ -576,8 +576,14 @@ impl<K: KeyStore, T: Transport, A: MembershipService> Endpoint<K, T, A> {
             Mode::Create {
                 bootstrap,
                 audience,
-                creation_id: _,
+                creation_id,
             } if audience.is_managed() => {
+                // Resumable creation exists for fixed audiences only (`ResumeCreate` rejects a
+                // managed audience). Refuse an id here instead of accepting and ignoring it: the
+                // caller would believe an interrupted create can be resumed.
+                if creation_id.is_some() {
+                    return Err(Error::Malformed);
+                }
                 if prior.is_some() {
                     return Err(Error::Conflict);
                 }
