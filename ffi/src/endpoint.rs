@@ -983,9 +983,13 @@ impl<K: KeyStore, T: Transport, A: MembershipService> Endpoint<K, T, A> {
                         .client()
                         .send_operation_for(sequence, &bytes.0)?
                         .ok_or(Error::State)?;
-                    // When the caller explicitly provides authorization on retry, enforce statement
-                    // verification, monotonic pin observation, era continuity, and audience authorization
-                    // BEFORE flushing the queued ciphertext so revoked devices never receive queued uploads!
+                    // When the caller provides authorization on retry, enforce statement
+                    // verification, monotonic pin observation, era continuity, and audience
+                    // authorization before this command flushes the queued ciphertext.
+                    // This guards this retry only. The ciphertext stays in the outbox, and any
+                    // command that flushes the outbox (a sync, for example) uploads it
+                    // unchecked. A host that learns of a revocation must cancel the prepared
+                    // send (`cancel_prepared_send`) to keep it from being uploaded.
                     if authorization.is_some() {
                         let auth_checked = self.authorize(authorization)?;
                         if op.upload_pending {

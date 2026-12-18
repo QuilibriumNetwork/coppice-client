@@ -335,6 +335,11 @@ impl<S: Store> Client<S> {
     ///
     /// Returns `Err(Error::Conflict)` if the message was already acknowledged as uploaded.
     /// Idempotent if called again on an already-cancelled or abandoned operation until retired.
+    ///
+    /// Until this succeeds the record stays queued, and every outbox flush may upload it:
+    /// cancelling is the only way to withhold a prepared send. An operation prepared by a
+    /// version that did not yet record its archive record has only its live record removed;
+    /// a paired archive record, if one was queued, is still uploaded.
     pub fn cancel_unuploaded_send(&mut self, sequence: u64) -> Result<Option<Id>> {
         let (rev, mut state) = self.load()?;
         let mut journal = state.send_journal()?;
