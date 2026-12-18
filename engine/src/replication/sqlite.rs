@@ -8,6 +8,8 @@ use std::{
 // Two selective index probes. A LEFT JOIN plus an OR here causes a group-wide
 // objects × indexes scan for every enrollment/object fetch as inventories grow.
 const WAKE_RETENTION_SECONDS: u64 = 86400;
+/// Tombstones kept before the longest-retired ones are forgotten.
+const MAX_TOMBSTONES: u64 = 1_000_000;
 const CLOCK: &str = "SELECT stamp FROM replica_clock WHERE singleton=1";
 const LOOKUP_IDS: &str = "SELECT id FROM replica_objects WHERE grp=?1 AND id=?2 UNION SELECT o.id FROM replica_indexes i JOIN replica_objects o ON o.id=i.id WHERE i.grp=?1 AND i.selector=?2 AND o.grp=?1 ORDER BY id LIMIT 4097";
 fn storage(e: impl std::fmt::Display) -> Error {
@@ -54,6 +56,7 @@ fn write_wake(tx: &rusqlite::Transaction<'_>, scope: Id, now: u64) -> Result<()>
 pub struct SqliteReplicaStore {
     db: Connection,
     _lock: Option<File>,
+    tombstone_limit: u64,
 }
 impl SqliteReplicaStore {
     /// Open a single-writer server database with durable indexes, tombstones and stream ID.
@@ -135,7 +138,7 @@ impl SqliteReplicaStore {
             .map_err(storage)?;
         }
         db.execute(
-            "CREATE INDEX IF NOT EXISTS replica_tombstones_age ON replica_tombstones(retired_at, id)",
+            "CREATE INDEX IF NOT EXISTS replica_tombstones_age ON replica_tombstones(retired_at)",
             [],
         )
         .map_err(storage)?;
@@ -147,6 +150,7 @@ impl SqliteReplicaStore {
         Ok(Self {
             db,
             _lock: Some(lock),
+            tombstone_limit: MAX_TOMBSTONES,
         })
     }
     /// Resume from a stable, independently provisioned service pin after owner changes.
@@ -191,7 +195,11 @@ impl SqliteReplicaStore {
         .map_err(storage)?;
         db.busy_timeout(std::time::Duration::from_secs(2))
             .map_err(storage)?;
-        Ok(Self { db, _lock: None })
+        Ok(Self {
+            db,
+            _lock: None,
+            tombstone_limit: MAX_TOMBSTONES,
+        })
     }
     /// Change arrival-stream identity after restoring/cloning a server backup. Clients rescan
     /// safely using their retained endpoint replay markers instead of carrying stale offsets.
@@ -746,8 +754,11 @@ impl ReplicaStore for SqliteReplicaStore {
             .map_err(storage)?;
         Ok(())
     }
+    /// Tombstones are bounded: beyond the limit the longest-retired ones are forgotten, so a
+    /// peer that still holds such an object can repair it here until the next collection
+    /// retires it again. Retirement itself never fails at the limit.
     fn retire(&mut self, ids: &[Id]) -> Result<usize> {
-        const MAX_TOMBSTONES: u64 = 1_000_000;
+        let limit = self.tombstone_limit;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -785,11 +796,14 @@ impl ReplicaStore for SqliteReplicaStore {
                 unsigned(r, 0)
             })
             .map_err(storage)?;
-        if tombstones > MAX_TOMBSTONES {
-            let excess = tombstones.saturating_sub(MAX_TOMBSTONES);
+        if tombstones > limit {
+            let excess = tombstones.saturating_sub(limit);
+            // Insertion order breaks ties. Ordering equal stamps by id would let a tombstone
+            // written by this very call be forgotten before older ones whenever the retention
+            // clock has not advanced between collections.
             tx.execute(
-                "DELETE FROM replica_tombstones WHERE id IN (\
-                     SELECT id FROM replica_tombstones ORDER BY retired_at ASC, id ASC LIMIT ?1\
+                "DELETE FROM replica_tombstones WHERE rowid IN (\
+                     SELECT rowid FROM replica_tombstones ORDER BY retired_at ASC, rowid ASC LIMIT ?1\
                  )",
                 [number(excess)?],
             )
@@ -900,5 +914,54 @@ mod query_tests {
             })
             .unwrap();
         assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn tombstone_limit_forgets_the_longest_retired_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SqliteReplicaStore::open(dir.path().join("tombstones")).unwrap();
+        store.tombstone_limit = 3;
+        // Only an object that is actually deleted leaves a tombstone, so store one per id first.
+        let retire = |store: &mut SqliteReplicaStore, ids: &[u8]| {
+            let ids = ids.iter().map(|id| [*id; 32]).collect::<Vec<Id>>();
+            for id in &ids {
+                store
+                    .db
+                    .execute(
+                        "INSERT INTO replica_objects(id, grp, cipher, body, accepted) VALUES(?1, ?2, ?1, ?3, 1)",
+                        params![id.as_slice(), [0xAAu8; 32].as_slice(), b"x".as_slice()],
+                    )
+                    .unwrap();
+            }
+            assert_eq!(store.retire(&ids).unwrap(), ids.len());
+        };
+        let retired = |store: &SqliteReplicaStore, ids: &[u8]| {
+            ids.iter()
+                .map(|id| store.is_retired([*id; 32]).unwrap())
+                .collect::<Vec<_>>()
+        };
+        // The retention clock never advances here, so every tombstone carries the same stamp
+        // and only insertion order can tell old from new.
+        for id in [9u8, 1, 5] {
+            retire(&mut store, &[id]);
+        }
+        assert_eq!(retired(&store, &[9, 1, 5]), [true, true, true]);
+        retire(&mut store, &[7]);
+        assert_eq!(retired(&store, &[9, 1, 5, 7]), [false, true, true, true]);
+        // An object that came back and is retired again refreshes its tombstone.
+        retire(&mut store, &[1]);
+        retire(&mut store, &[8]);
+        assert_eq!(retired(&store, &[1, 5, 7, 8]), [true, false, true, true]);
+        // One oversized batch keeps its own most recent ids, whatever their byte order.
+        retire(&mut store, &[6, 4, 3, 2]);
+        assert_eq!(
+            retired(&store, &[1, 7, 8, 6, 4, 3, 2]),
+            [false, false, false, false, true, true, true]
+        );
+        // Refreshing a tombstone under a later clock stamp keeps it just the same.
+        store.advance_retention_clock(50).unwrap();
+        retire(&mut store, &[4]);
+        retire(&mut store, &[10]);
+        assert_eq!(retired(&store, &[4, 3, 2, 10]), [true, false, true, true]);
     }
 }
