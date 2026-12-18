@@ -533,3 +533,63 @@ fn retirement_keeps_a_sender_usable_beyond_the_journal_capacity() {
     assert!(a.send_once(4098, b"next message").unwrap().upload.is_ok());
     assert!(storage.load().unwrap().is_some());
 }
+
+#[test]
+fn cancel_unuploaded_send_clears_live_and_archive_outbox_and_preserves_ratchet() {
+    let (mut a, mut b, _, _) = fixture();
+    let ids = [
+        a.client().device_id().unwrap(),
+        b.client().device_id().unwrap(),
+    ];
+    // Switch to Policy::AllRetained so prepare_send creates BOTH live (kind 3) and archive (kind 8) outbox records!
+    a.change_members(&ids, Policy::AllRetained).unwrap();
+    b.sync().unwrap();
+
+    let prepared = a.client_mut().prepare_send(1, b"do not upload").unwrap();
+    let msg_id = prepared.message_id.unwrap();
+    assert!(prepared.upload_pending);
+    let outbox_before = a.client().outbox().unwrap().len();
+    assert!(
+        outbox_before >= 2,
+        "retained send must stage both live and archive outbox records"
+    );
+    assert!(a.client().send_operation_era(1).unwrap().is_some());
+
+    // Cancel before upload -> removes BOTH live (kind 3) and archive (kind 8) records while preserving
+    // any shared control records (e.g. sender updates / directory records), leaves ratchet intact, allows retirement!
+    assert_eq!(a.client_mut().cancel_unuploaded_send(1).unwrap(), Some(msg_id));
+    assert_eq!(a.client_mut().cancel_unuploaded_send(1).unwrap(), Some(msg_id)); // idempotent
+    assert!(a.client().send_operation_cancelled(1).unwrap());
+    let remaining_outbox = a.client().outbox().unwrap();
+    assert!(!remaining_outbox.iter().any(|o| o.id == msg_id));
+    assert_eq!(
+        remaining_outbox.len(),
+        outbox_before - 2,
+        "cancelling retained send must remove exactly both live and paired archive records"
+    );
+    assert!(!a.client().send_operation(1).unwrap().unwrap().upload_pending);
+    assert!(matches!(a.send_once(1, b"do not upload"), Err(Error::Replay)));
+    a.client_mut().retire_sends_through(1).unwrap();
+    // Flushing shared control records succeeds and delivers ZERO messages to Bob!
+    a.flush().unwrap();
+    b.poll().unwrap();
+    assert!(b.client().storage().0.lock().unwrap().store.messages().is_empty());
+
+    // Next send uses the next ratchet counter cleanly and recipient b decrypts it without desync!
+    let sent2 = a.send_once(2, b"second after cancel").unwrap();
+    assert!(sent2.upload.is_ok());
+    // Already-uploaded send CANNOT be cancelled!
+    assert!(matches!(
+        a.client_mut().cancel_unuploaded_send(2),
+        Err(Error::Conflict)
+    ));
+    b.poll().unwrap();
+    let b_guard = b.client().storage().0.lock().unwrap();
+    let received: Vec<&[u8]> = b_guard
+        .store
+        .messages()
+        .iter()
+        .map(|m| m.plaintext.as_slice())
+        .collect();
+    assert_eq!(received, vec![b"second after cancel".as_slice()]);
+}

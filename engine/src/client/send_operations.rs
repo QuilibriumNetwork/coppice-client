@@ -3,7 +3,46 @@ use super::*;
 use std::collections::BTreeMap as Entries;
 
 const EXTENSION: u8 = 4;
+const META_EXTENSION: u8 = 9;
 const MAX_OPERATIONS: usize = 4096;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PreparedMeta {
+    era: Id,
+    archive_record: Option<Id>,
+    archive_segment: Option<Id>,
+    cancelled: bool,
+}
+impl Wire for PreparedMeta {
+    fn put(&self, out: &mut Vec<u8>) {
+        self.era.put(out);
+        self.archive_record.put(out);
+        self.archive_segment.put(out);
+        u8::from(self.cancelled).put(out);
+    }
+    fn get(reader: &mut crate::codec::Reader<'_>) -> Result<Self> {
+        let era = Id::get(reader)?;
+        let archive_record = Option::<Id>::get(reader)?;
+        let archive_segment = Option::<Id>::get(reader)?;
+        let cancelled = match u8::get(reader)? {
+            0 => false,
+            1 => true,
+            _ => return Err(Error::Malformed),
+        };
+        Ok(Self {
+            era,
+            archive_record,
+            archive_segment,
+            cancelled,
+        })
+    }
+}
+
+#[derive(Default)]
+struct PreparedMetaMap {
+    entries: Entries<u64, PreparedMeta>,
+}
+crate::codec::wire_struct!(PreparedMetaMap { entries });
 
 #[derive(Clone)]
 struct Entry {
@@ -80,7 +119,27 @@ impl State {
     fn save_send_journal(&mut self, journal: Journal) {
         self.extensions.insert(EXTENSION, Secret(journal.encode()));
     }
-    pub(super) fn finish_send_operation(&mut self, sequence: u64, message: Id) -> Result<()> {
+    fn send_meta(&self) -> Result<PreparedMetaMap> {
+        match self.extensions.get(&META_EXTENSION) {
+            Some(value) => PreparedMetaMap::decode(&value.0),
+            None => Ok(PreparedMetaMap::default()),
+        }
+    }
+    fn save_send_meta(&mut self, meta: PreparedMetaMap) {
+        if meta.entries.is_empty() {
+            self.extensions.remove(&META_EXTENSION);
+        } else {
+            self.extensions.insert(META_EXTENSION, Secret(meta.encode()));
+        }
+    }
+    pub(super) fn finish_send_operation(
+        &mut self,
+        sequence: u64,
+        message: Id,
+        era: Id,
+        archive_record: Option<Id>,
+        archive_segment: Option<Id>,
+    ) -> Result<()> {
         let mut journal = self.send_journal()?;
         let entry = journal.entries.get_mut(&sequence).ok_or(Error::State)?;
         if entry.message.is_some() || entry.abandoned {
@@ -88,6 +147,17 @@ impl State {
         }
         entry.message = Some(message);
         self.save_send_journal(journal);
+        let mut meta = self.send_meta()?;
+        meta.entries.insert(
+            sequence,
+            PreparedMeta {
+                era,
+                archive_record,
+                archive_segment,
+                cancelled: false,
+            },
+        );
+        self.save_send_meta(meta);
         Ok(())
     }
 }
@@ -127,15 +197,45 @@ impl<S: Store> Client<S> {
         }) {
             return Err(Error::Conflict);
         }
+        let meta = state.send_meta()?;
+        let cancelled = meta
+            .entries
+            .get(&sequence)
+            .is_some_and(|m| m.cancelled);
         Ok(Some(SendOperation {
             sequence,
             message_id: entry.message,
             abandoned: entry.abandoned,
             upload_pending: !entry.abandoned
+                && !cancelled
                 && entry
                     .message
                     .is_none_or(|id| state.outbox.contains_key(&id)),
         }))
+    }
+    /// Return the encryption era recorded when a prepared send operation was committed, if known.
+    pub fn send_operation_era(&self, sequence: u64) -> Result<Option<Id>> {
+        let (_, state) = self.load()?;
+        let journal = state.send_journal()?;
+        if sequence == 0 || sequence <= journal.retired {
+            return Err(Error::Replay);
+        }
+        let meta = state.send_meta()?;
+        Ok(meta
+            .entries
+            .get(&sequence)
+            .map(|m| m.era)
+            .filter(|era| *era != [0; 32]))
+    }
+    /// Return true if a prepared send operation was explicitly cancelled before upload.
+    pub fn send_operation_cancelled(&self, sequence: u64) -> Result<bool> {
+        let (_, state) = self.load()?;
+        let journal = state.send_journal()?;
+        if sequence == 0 || sequence <= journal.retired {
+            return Err(Error::Replay);
+        }
+        let meta = state.send_meta()?;
+        Ok(meta.entries.get(&sequence).is_some_and(|m| m.cancelled))
     }
     /// Reserve an application operation and prepare its message exactly once.
     ///
@@ -173,8 +273,9 @@ impl<S: Store> Client<S> {
         if sequence == 0 || sequence <= journal.retired {
             return Err(Error::Replay);
         }
+        let meta = state.send_meta()?;
         if let Some(entry) = journal.entries.get(&sequence) {
-            if entry.abandoned {
+            if entry.abandoned || meta.entries.get(&sequence).is_some_and(|m| m.cancelled) {
                 return Err(Error::Replay);
             }
             if entry.digest != digest {
@@ -228,10 +329,55 @@ impl<S: Store> Client<S> {
         state.save_send_journal(journal);
         self.save(rev, &state)
     }
+    /// Permanently cancel an unuploaded prepared send operation, removing its live record (and any
+    /// paired retained archive record/segment) from the local outbox without ever rewinding sender
+    /// ratchet counters or reusing the sequence.
+    ///
+    /// Returns `Err(Error::Conflict)` if the message was already acknowledged as uploaded.
+    /// Idempotent if called again on an already-cancelled or abandoned operation until retired.
+    pub fn cancel_unuploaded_send(&mut self, sequence: u64) -> Result<Option<Id>> {
+        let (rev, mut state) = self.load()?;
+        let mut journal = state.send_journal()?;
+        if sequence == 0 || sequence <= journal.retired {
+            return Err(Error::Replay);
+        }
+        let mut meta = state.send_meta()?;
+        let entry = journal.entries.get_mut(&sequence).ok_or(Error::State)?;
+        if entry.abandoned || meta.entries.get(&sequence).is_some_and(|m| m.cancelled) {
+            return Ok(entry.message);
+        }
+        let Some(msg_id) = entry.message else {
+            entry.abandoned = true;
+            state.save_send_journal(journal);
+            self.save(rev, &state)?;
+            return Ok(None);
+        };
+        if !state.outbox.contains_key(&msg_id) {
+            return Err(Error::Conflict);
+        }
+        state.outbox.remove(&msg_id);
+        let entry_meta = meta.entries.entry(sequence).or_insert(PreparedMeta {
+            era: [0; 32],
+            archive_record: None,
+            archive_segment: None,
+            cancelled: false,
+        });
+        if let Some(arc_rec) = entry_meta.archive_record {
+            state.outbox.remove(&arc_rec);
+        }
+        if let Some(arc_seg) = entry_meta.archive_segment {
+            state.archives.remove(&arc_seg);
+            state.archive_order.remove(&arc_seg);
+        }
+        entry_meta.cancelled = true;
+        state.save_send_meta(meta);
+        self.save(rev, &state)?;
+        Ok(Some(msg_id))
+    }
     /// Retire completed application operations through this inclusive sequence.
     ///
     /// Call only after the application durably resolves every draft through this watermark.
-    /// Pending operations prevent retirement; abandoned intents may be retired. The watermark
+    /// Pending operations prevent retirement; abandoned and cancelled intents may be retired. The watermark
     /// may also cover sequences reserved and cancelled by the host before any SDK intent
     /// existed. Those unused sequences are permanently burned, never made available again.
     /// Dropping receipts never permits duplicate encryption. At most 4096 unretired
@@ -239,11 +385,14 @@ impl<S: Store> Client<S> {
     pub fn retire_sends_through(&mut self, sequence: u64) -> Result<()> {
         let (rev, mut state) = self.load()?;
         let mut journal = state.send_journal()?;
+        let mut meta = state.send_meta()?;
         if sequence <= journal.retired {
             return Ok(());
         }
-        if journal.entries.range(..=sequence).any(|(_, entry)| {
+        if journal.entries.range(..=sequence).any(|(seq, entry)| {
+            let cancelled = meta.entries.get(seq).is_some_and(|m| m.cancelled);
             !entry.abandoned
+                && !cancelled
                 && entry
                     .message
                     .is_none_or(|id| state.outbox.contains_key(&id))
@@ -252,7 +401,9 @@ impl<S: Store> Client<S> {
         }
         journal.entries.retain(|id, _| *id > sequence);
         journal.retired = sequence;
+        meta.entries.retain(|id, _| *id > sequence);
         state.save_send_journal(journal);
+        state.save_send_meta(meta);
         self.save(rev, &state)
     }
 }

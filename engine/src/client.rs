@@ -2457,6 +2457,8 @@ impl<S: Store> Client<S> {
         let header_ad = args(&[&r.public(), &digest]);
         r.first =
             crypto::seal_derived(&metadata, b"sender envelope", &header_ad, &header.encode())?;
+        let mut archive_record_id = None;
+        let mut archive_segment_id = None;
         if let Some((cap, frame)) = archived_frame {
             let archive_plain = ArchivePlain {
                 author: session
@@ -2493,6 +2495,8 @@ impl<S: Store> Client<S> {
             if let Some(roots) = retention {
                 archived.dependencies = roots.to_vec();
             }
+            archive_record_id = Some(archived.id);
+            archive_segment_id = Some(cap.segment);
             s.outbox.insert(archived.id, archived);
             s.archive_order
                 .insert(cap.segment, pages::ArchiveOrder::new(&cap, &header));
@@ -2515,7 +2519,7 @@ impl<S: Store> Client<S> {
             s.outbox.insert(out.id, out.clone());
         }
         if let Some(sequence) = operation {
-            s.finish_send_operation(sequence, out.id)?;
+            s.finish_send_operation(sequence, out.id, era, archive_record_id, archive_segment_id)?;
         }
         // Local history and the immutable ciphertext share the same commitment.
         // A crash must never leave a committed send without its original author,
