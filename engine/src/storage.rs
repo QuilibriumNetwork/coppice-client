@@ -137,6 +137,10 @@ pub struct MemoryStore {
     state: Option<Snapshot>,
     stamp: Option<SnapshotStamp>,
     messages: Vec<StoredMessage>,
+    /// Cursor of each retained message, parallel to `messages`. Cursors start at 1, ascend in
+    /// commit order and are never reused, as in the SQLite store.
+    cursors: Vec<i64>,
+    last_cursor: i64,
 }
 impl MemoryStore {
     /// Read messages atomically recorded during successful send/receive transactions.
@@ -172,6 +176,8 @@ impl Store for MemoryStore {
                 .iter()
                 .any(|m| m.id == message.id && m.historical == message.historical)
             {
+                self.last_cursor = self.last_cursor.checked_add(1).ok_or(Error::Limit)?;
+                self.cursors.push(self.last_cursor);
                 self.messages.push(StoredMessage {
                     id: message.id,
                     sender: message.sender,
@@ -195,18 +201,85 @@ impl Store for MemoryStore {
         Ok(())
     }
     fn purge_message(&mut self, id: Id, historical: bool) -> Result<bool> {
-        let before = self.messages.len();
-        self.messages
-            .retain(|m| !(m.id == id && m.historical == historical));
-        Ok(self.messages.len() != before)
+        let Some(at) = self
+            .messages
+            .iter()
+            .position(|m| m.id == id && m.historical == historical)
+        else {
+            return Ok(false);
+        };
+        self.messages.remove(at);
+        self.cursors.remove(at);
+        Ok(true)
     }
     fn purge_messages_through(&mut self, through: i64) -> Result<u64> {
         if through <= 0 {
             return Err(Error::Limit);
         }
-        let n = (through as usize).min(self.messages.len());
+        // `through` is a cursor, not a count: repeating the call deletes nothing more, and
+        // earlier single purges do not shift which messages it covers.
+        let n = self.cursors.partition_point(|cursor| *cursor <= through);
         self.messages.drain(..n);
+        self.cursors.drain(..n);
         Ok(n as u64)
+    }
+}
+
+#[cfg(test)]
+mod memory_purge_tests {
+    use super::*;
+
+    fn add(store: &mut MemoryStore, revision: u64, ids: &[u8]) {
+        let messages = ids
+            .iter()
+            .map(|id| ReceivedMessage {
+                id: [*id; 32],
+                sender: [0; 32],
+                era: [0; 32],
+                era_sequence: None,
+                retained: false,
+                historical: false,
+                original_id: None,
+                plaintext: b"m",
+            })
+            .collect::<Vec<_>>();
+        store
+            .commit(
+                revision.checked_sub(1).filter(|r| *r > 0),
+                Snapshot {
+                    revision,
+                    bytes: Zeroizing::new(vec![revision as u8]),
+                },
+                &messages,
+            )
+            .unwrap();
+    }
+    fn ids(store: &MemoryStore) -> Vec<u8> {
+        store.messages().iter().map(|m| m.id[0]).collect()
+    }
+
+    #[test]
+    fn purge_through_is_a_stable_cursor_not_a_count() {
+        let mut store = MemoryStore::default();
+        add(&mut store, 1, &[1, 2, 3]);
+        add(&mut store, 2, &[4, 5]);
+        assert!(matches!(store.purge_messages_through(0), Err(Error::Limit)));
+        assert_eq!(store.purge_messages_through(2).unwrap(), 2);
+        assert_eq!(ids(&store), [3, 4, 5]);
+        // The same cursor again deletes nothing more.
+        assert_eq!(store.purge_messages_through(2).unwrap(), 0);
+        assert_eq!(ids(&store), [3, 4, 5]);
+        // A single purge in the middle does not shift later cursors.
+        assert!(store.purge_message([4; 32], false).unwrap());
+        assert!(!store.purge_message([4; 32], false).unwrap());
+        assert_eq!(store.purge_messages_through(3).unwrap(), 1);
+        assert_eq!(ids(&store), [5]);
+        // Cursors are never reused: a later message is past every earlier cursor.
+        add(&mut store, 3, &[6]);
+        assert_eq!(store.purge_messages_through(5).unwrap(), 1);
+        assert_eq!(ids(&store), [6]);
+        assert_eq!(store.purge_messages_through(6).unwrap(), 1);
+        assert!(ids(&store).is_empty());
     }
 }
 
