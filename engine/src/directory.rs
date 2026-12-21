@@ -336,25 +336,46 @@ fn cover_levels(group: &Id, entries: &[Cover]) -> Result<Vec<Vec<Id>>> {
     }
     Ok(levels)
 }
-pub(crate) fn cover_root(group: &Id, entries: &[Cover]) -> Result<Id> {
-    Ok(cover_levels(group, entries)?.last().unwrap()[0])
+pub(crate) struct CoverTree {
+    count: usize,
+    levels: Vec<Vec<Id>>,
 }
+impl CoverTree {
+    pub(crate) fn build(group: &Id, entries: &[Cover]) -> Result<Self> {
+        Ok(Self {
+            count: entries.len(),
+            levels: cover_levels(group, entries)?,
+        })
+    }
+    pub(crate) fn root(&self) -> Id {
+        self.levels.last().unwrap()[0]
+    }
+    pub(crate) fn proof(&self, index: usize) -> Result<Proof> {
+        if index >= self.count {
+            return Err(Error::Malformed);
+        }
+        let mut i = index;
+        let mut siblings = Vec::with_capacity(self.levels.len().saturating_sub(1));
+        for level in self.levels.iter().take(self.levels.len() - 1) {
+            siblings.push(level[i ^ 1]);
+            i >>= 1;
+        }
+        Ok(Proof {
+            index: index as u64,
+            count: self.count as u64,
+            siblings,
+        })
+    }
+}
+pub(crate) fn cover_root(group: &Id, entries: &[Cover]) -> Result<Id> {
+    Ok(CoverTree::build(group, entries)?.root())
+}
+#[cfg(test)]
 pub(crate) fn cover_proof(group: &Id, entries: &[Cover], index: usize) -> Result<Proof> {
     if index >= entries.len() {
         return Err(Error::Malformed);
     }
-    let levels = cover_levels(group, entries)?;
-    let mut i = index;
-    let mut siblings = Vec::new();
-    for level in levels.iter().take(levels.len() - 1) {
-        siblings.push(level[i ^ 1]);
-        i >>= 1;
-    }
-    Ok(Proof {
-        index: index as u64,
-        count: entries.len() as u64,
-        siblings,
-    })
+    CoverTree::build(group, entries)?.proof(index)
 }
 pub(crate) fn verify_cover(
     group: &Id,
@@ -669,5 +690,116 @@ mod tests {
             selected.ticket[0] ^= 1;
             assert!(verify_cover(&group, &root, 7, &selected, &proof).is_err());
         }
+    }
+    fn reference_cover_proof(group: &Id, entries: &[Cover], index: usize) -> Result<Proof> {
+        if index >= entries.len() {
+            return Err(Error::Malformed);
+        }
+        let levels = cover_levels(group, entries)?;
+        let mut i = index;
+        let mut siblings = Vec::new();
+        for level in levels.iter().take(levels.len() - 1) {
+            siblings.push(level[i ^ 1]);
+            i >>= 1;
+        }
+        Ok(Proof {
+            index: index as u64,
+            count: entries.len() as u64,
+            siblings,
+        })
+    }
+    #[test]
+    fn cover_tree_matches_reference_proof_byte_for_byte_and_enforces_bounds() {
+        let group = [9; 32];
+        assert!(matches!(CoverTree::build(&group, &[]), Err(Error::Limit)));
+        let make_cover = |count: usize| -> Vec<Cover> {
+            (0..count)
+                .map(|i| {
+                    let b = (i as u32).to_be_bytes();
+                    let mut node = [0u8; 32];
+                    node[..4].copy_from_slice(&b);
+                    let mut ticket = [0xA5u8; 32];
+                    ticket[..4].copy_from_slice(&b);
+                    Cover {
+                        catalog: [3; 32],
+                        node,
+                        ticket,
+                    }
+                })
+                .collect()
+        };
+        assert!(matches!(
+            CoverTree::build(&group, &make_cover(4097)),
+            Err(Error::Limit)
+        ));
+        for count in [1usize, 2, 7, 16, 65, 258, 4096] {
+            let cover = make_cover(count);
+            let tree = CoverTree::build(&group, &cover).unwrap();
+            let ref_levels = cover_levels(&group, &cover).unwrap();
+            let ref_root = ref_levels.last().unwrap()[0];
+            assert_eq!(tree.root(), ref_root);
+            assert_eq!(cover_root(&group, &cover).unwrap(), ref_root);
+            let sample: Vec<usize> = if count <= 65 {
+                (0..count).collect()
+            } else {
+                vec![0, 1, 15, 64, 127, 128, count / 2, count - 2, count - 1]
+            };
+            for i in sample {
+                let p_tree = tree.proof(i).unwrap();
+                let p_ref = reference_cover_proof(&group, &cover, i).unwrap();
+                assert_eq!(p_tree.index, p_ref.index);
+                assert_eq!(p_tree.count, p_ref.count);
+                assert_eq!(p_tree.siblings, p_ref.siblings);
+                verify_cover(&group, &ref_root, count as u64, &cover[i], &p_tree).unwrap();
+            }
+            assert!(matches!(tree.proof(count), Err(Error::Malformed)));
+        }
+
+        // Frozen independent golden vectors for non-power-of-two C=7 (group=[4;32], catalog=[1;32],
+        // node=[i;32], ticket=[i+10;32]) computed directly from the protocol SHAKE256 spec.
+        let golden_group = [4u8; 32];
+        let golden_cover: Vec<_> = (0..7u8)
+            .map(|i| Cover {
+                catalog: [1; 32],
+                node: [i; 32],
+                ticket: [i + 10; 32],
+            })
+            .collect();
+        let golden_tree = CoverTree::build(&golden_group, &golden_cover).unwrap();
+        let expected_root: Id = [
+            0xc0, 0x02, 0xd7, 0xee, 0x1b, 0xd9, 0x92, 0x58, 0xd4, 0x60, 0x68, 0x73, 0x57, 0xa4,
+            0x90, 0x9b, 0xe3, 0xec, 0x56, 0xa0, 0xfe, 0x3b, 0x55, 0x97, 0xaa, 0xd5, 0x7a, 0xd1,
+            0xb4, 0xb0, 0x7b, 0x68,
+        ];
+        let expected_sibs: [Id; 3] = [
+            [
+                0xb4, 0xd1, 0x52, 0xd6, 0x3c, 0x5e, 0xbf, 0x58, 0x7d, 0x95, 0x6c, 0x70, 0x47, 0x30,
+                0x4b, 0xc1, 0x97, 0x7e, 0xab, 0x8f, 0x58, 0xf5, 0xe9, 0x98, 0xd5, 0xd8, 0x6a, 0xda,
+                0xc6, 0x6f, 0xe2, 0xa5,
+            ],
+            [
+                0xc6, 0x3a, 0xc5, 0xb4, 0x70, 0xe2, 0x63, 0xad, 0x34, 0x46, 0x8c, 0x49, 0xff, 0x9f,
+                0xf5, 0xa6, 0x11, 0x71, 0x25, 0xb9, 0x98, 0xcc, 0xf2, 0xb9, 0x46, 0x34, 0xad, 0x39,
+                0xc7, 0x8a, 0xfc, 0x64,
+            ],
+            [
+                0xc8, 0x77, 0x63, 0x94, 0x63, 0x83, 0x5c, 0xe3, 0xf1, 0xba, 0x34, 0x67, 0x37, 0x91,
+                0x76, 0x2d, 0xac, 0x73, 0x07, 0x34, 0xca, 0xeb, 0x76, 0x8c, 0xbb, 0xb7, 0x4c, 0x68,
+                0x91, 0x33, 0x23, 0x4b,
+            ],
+        ];
+        assert_eq!(golden_tree.root(), expected_root);
+        let golden_proof = golden_tree.proof(3).unwrap();
+        assert_eq!(golden_proof.index, 3);
+        assert_eq!(golden_proof.count, 7);
+        assert_eq!(golden_proof.siblings.as_slice(), &expected_sibs);
+        verify_cover(
+            &golden_group,
+            &expected_root,
+            7,
+            &golden_cover[3],
+            &golden_proof,
+        )
+        .unwrap();
     }
 }
