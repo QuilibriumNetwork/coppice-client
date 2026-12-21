@@ -3273,6 +3273,107 @@ fn group_documents_bind_the_original_authority_and_every_commitment_field() {
 }
 
 #[test]
+fn ffi_seed_free_create_device_authorizes_and_revokes_without_touching_seed() {
+    let _serial = SERIAL.lock().unwrap();
+    let f = Fixture::new();
+    let seed = "42".repeat(64);
+    let deployment = "11".repeat(32);
+
+    // 1. Primary device creates account with seed and enrolls revision 1.
+    let (primary, s1, p_info) = f.open_account(json!({
+        "version": 1,
+        "path": f.path.join("primary_acct"),
+        "namespace": "acct-primary",
+        "application": "haydn.test.accounts",
+        "deployment": deployment,
+        "mode": {"kind": "create", "seed": seed}
+    }));
+    assert_eq!(s1, 0, "{p_info}");
+    let root_pk = p_info["ok"]["public_key"].as_str().unwrap().to_string();
+    let acct_id = p_info["ok"]["account"].as_str().unwrap().to_string();
+    let primary_auth = ok(primary, json!({"op":"status"}))["device"].clone();
+    let rev1 = ok(primary, json!({"op":"enrollment","seed":seed,"previous":null}))["statement"].clone();
+    ok(primary, json!({"op":"observe","statement":rev1}));
+
+    // Malformed public_key MUST fail closed.
+    let (_, bad_s, _) = f.open_account(json!({
+        "version": 1,
+        "path": f.path.join("bad_secondary"),
+        "namespace": "acct-bad-sec",
+        "application": "haydn.test.accounts",
+        "deployment": deployment,
+        "mode": {"kind": "create_device", "public_key": "001122"}
+    }));
+    assert_ne!(bad_s, 0);
+
+    // 2. Secondary device opens with ONLY `public_key` (NO seed!)
+    let (secondary, s2, sec_info) = f.open_account(json!({
+        "version": 1,
+        "path": f.path.join("secondary_acct"),
+        "namespace": "acct-secondary",
+        "application": "haydn.test.accounts",
+        "deployment": deployment,
+        "mode": {"kind": "create_device", "public_key": root_pk}
+    }));
+    assert_eq!(s2, 0, "{sec_info}");
+    assert_eq!(sec_info["ok"]["account"], acct_id);
+    let sec_status = ok(secondary, json!({"op":"status"}));
+    let sec_auth = sec_status["device"].clone();
+
+    // Secondary fails closed before being authorized in an observed statement.
+    assert_ne!(
+        call(secondary, json!({
+            "op":"request","statement":rev1,"method":"GET","target":"/v1/ping","body":"","timestamp":1000
+        })).0,
+        0
+    );
+
+    // 3. Primary approves secondary's AuthorizedDevice in revision 2.
+    let rev2 = ok(primary, json!({
+        "op":"change_devices",
+        "seed": seed,
+        "previous": rev1,
+        "devices": [primary_auth, sec_auth]
+    }))["statement"].clone();
+    ok(primary, json!({"op":"observe","statement":rev2}));
+
+    // 4. Secondary observes rev 2 -> can now sign authenticated requests and reopen via `existing`!
+    ok(secondary, json!({"op":"observe","statement":rev2}));
+    ok(secondary, json!({
+        "op":"request","statement":rev2,"method":"GET","target":"/v1/ping","body":"","timestamp":1000
+    }));
+    close(secondary);
+
+    let (sec_reopened, s3, _) = f.open_account(json!({
+        "version": 1,
+        "path": f.path.join("secondary_acct"),
+        "namespace": "acct-secondary",
+        "application": "haydn.test.accounts",
+        "deployment": deployment,
+        "mode": {"kind": "existing", "account": acct_id}
+    }));
+    assert_eq!(s3, 0);
+
+    // 5. Primary revokes secondary in rev 3 -> secondary observes rev 3 and fails closed!
+    let rev3 = ok(primary, json!({
+        "op":"change_devices",
+        "seed": seed,
+        "previous": rev2,
+        "devices": [primary_auth]
+    }))["statement"].clone();
+    ok(sec_reopened, json!({"op":"observe","statement":rev3}));
+    assert_ne!(
+        call(sec_reopened, json!({
+            "op":"request","statement":rev3,"method":"GET","target":"/v1/ping","body":"","timestamp":1001
+        })).0,
+        0
+    );
+
+    close(sec_reopened);
+    close(primary);
+}
+
+#[test]
 fn ffi_purge_message_and_through_preserve_cursors_and_protocol_state() {
     let _serial = SERIAL.lock().unwrap();
     let f = Fixture::new();
