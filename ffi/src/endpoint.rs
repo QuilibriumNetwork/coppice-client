@@ -306,6 +306,9 @@ pub enum Command {
     AbandonSend {
         sequence: u64,
     },
+    CancelPreparedSend {
+        sequence: u64,
+    },
     RetireSends {
         through: u64,
     },
@@ -315,6 +318,14 @@ pub enum Command {
     },
     LiveMessage {
         id: Identifier,
+    },
+    PurgeMessage {
+        id: Identifier,
+        #[serde(default)]
+        historical: bool,
+    },
+    PurgeMessagesThrough {
+        through: i64,
     },
     Sync,
     Poll,
@@ -1095,12 +1106,54 @@ impl<K: KeyStore, T: Transport, A: MembershipService> Endpoint<K, T, A> {
                 bytes,
                 authorization,
             } => {
-                let prepared = self
-                    .driver
-                    .client()
-                    .send_operation(sequence)?
-                    .is_some_and(|o| o.message_id.is_some());
+                let existing = self.driver.client().send_operation(sequence)?;
+                let prepared = existing.is_some_and(|o| o.message_id.is_some());
                 let attempt = if prepared {
+                    if self.driver.client().send_operation_cancelled(sequence)? {
+                        return Err(Error::Replay);
+                    }
+                    let op = self
+                        .driver
+                        .client()
+                        .send_operation_for(sequence, &bytes.0)?
+                        .ok_or(Error::State)?;
+                    // When the caller provides authorization on retry, enforce statement
+                    // verification, monotonic pin observation, era continuity, and audience
+                    // authorization before this command flushes the queued ciphertext.
+                    // This guards this retry only. The ciphertext stays in the outbox, and any
+                    // command that flushes the outbox (a sync, for example) uploads it
+                    // unchecked. A host that learns of a revocation must cancel the prepared
+                    // send (`cancel_prepared_send`) to keep it from being uploaded.
+                    if authorization.is_some() {
+                        let auth_checked = self.authorize(authorization)?;
+                        if op.upload_pending {
+                            if let Some(prep_era) =
+                                self.driver.client().send_operation_era(sequence)?
+                            {
+                                if self.driver.client().current_era()?.map(|(era, _)| era)
+                                    != Some(prep_era)
+                                {
+                                    return Err(Error::Conflict);
+                                }
+                            }
+                            if let Some((policy, auth, members)) = auth_checked {
+                                let (_, roster) = self.driver.client().verified_audience()?;
+                                policy.check(
+                                    self.driver.client().group_id()?,
+                                    &roster,
+                                    &auth.statements,
+                                    &members,
+                                )?;
+                                if let Some(pins) = &mut self.managed_pins {
+                                    pins.observe(&auth.statements, true)?;
+                                }
+                            }
+                        } else if let Some((_, auth, _)) = auth_checked {
+                            if let Some(pins) = &mut self.managed_pins {
+                                pins.observe(&auth.statements, true)?;
+                            }
+                        }
+                    }
                     // Only recover already validated immutable ciphertext. prepare_send
                     // still rejects any different body under this operation sequence.
                     self.driver.send_once(sequence, &bytes.0)?
@@ -1241,6 +1294,10 @@ impl<K: KeyStore, T: Transport, A: MembershipService> Endpoint<K, T, A> {
                 self.driver.client_mut().abandon_send(sequence)?;
                 json!({})
             }
+            Command::CancelPreparedSend { sequence } => {
+                let id = self.driver.client_mut().cancel_unuploaded_send(sequence)?;
+                json!({"cancelled": true, "message_id": id.map(Identifier)})
+            }
             Command::RetireSends { through } => {
                 self.driver.client_mut().retire_sends_through(through)?;
                 if self.has_attachments()? {
@@ -1280,6 +1337,14 @@ impl<K: KeyStore, T: Transport, A: MembershipService> Endpoint<K, T, A> {
             Command::LiveMessage { id } => {
                 json!({"message":self.driver.client().storage().live_message(id.0)?
                 .map(|(cursor, message)| message_row(cursor, message))})
+            }
+            Command::PurgeMessage { id, historical } => {
+                let purged = self.driver.client_mut().purge_message(id.0, historical)?;
+                json!({"purged": purged})
+            }
+            Command::PurgeMessagesThrough { through } => {
+                let purged = self.driver.client_mut().purge_messages_through(through)?;
+                json!({"purged": purged})
             }
             Command::Sync => report(self.driver.sync()?),
             Command::Poll => report(self.driver.poll()?),

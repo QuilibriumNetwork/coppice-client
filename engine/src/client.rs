@@ -1477,6 +1477,16 @@ impl<S: Store> Client<S> {
     pub fn storage(&self) -> &S {
         &self.store
     }
+    /// Permanently delete one locally retained application message `(id, historical)` without
+    /// altering protocol state, replay markers, ratchet counters, or pagination monotonicity.
+    pub fn purge_message(&mut self, id: Id, historical: bool) -> Result<bool> {
+        self.store.purge_message(id, historical)
+    }
+    /// Permanently delete locally retained application messages with cursor `<= through` without
+    /// altering protocol state, replay markers, ratchet counters, or pagination monotonicity.
+    pub fn purge_messages_through(&mut self, through: i64) -> Result<u64> {
+        self.store.purge_messages_through(through)
+    }
     pub(crate) fn defer_record(&mut self, bytes: &[u8]) -> Result<()> {
         let (rev, mut s) = self.load()?;
         let record = Record::decode(bytes)?;
@@ -2461,6 +2471,8 @@ impl<S: Store> Client<S> {
         let header_ad = args(&[&r.public(), &digest]);
         r.first =
             crypto::seal_derived(&metadata, b"sender envelope", &header_ad, &header.encode())?;
+        let mut archive_record_id = None;
+        let mut archive_segment_id = None;
         if let Some((cap, frame)) = archived_frame {
             let archive_plain = ArchivePlain {
                 author: session
@@ -2497,6 +2509,8 @@ impl<S: Store> Client<S> {
             if let Some(roots) = retention {
                 archived.dependencies = roots.to_vec();
             }
+            archive_record_id = Some(archived.id);
+            archive_segment_id = Some(cap.segment);
             s.outbox.insert(archived.id, archived);
             s.archive_order
                 .insert(cap.segment, pages::ArchiveOrder::new(&cap, &header));
@@ -2519,7 +2533,7 @@ impl<S: Store> Client<S> {
             s.outbox.insert(out.id, out.clone());
         }
         if let Some(sequence) = operation {
-            s.finish_send_operation(sequence, out.id)?;
+            s.finish_send_operation(sequence, out.id, era, archive_record_id, archive_segment_id)?;
         }
         // Local history and the immutable ciphertext share the same commitment.
         // A crash must never leave a committed send without its original author,
