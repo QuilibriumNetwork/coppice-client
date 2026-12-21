@@ -1557,6 +1557,7 @@ struct Control {
     releases: AtomicUsize,
     lose: AtomicBool,
     lose_put: AtomicBool,
+    delivery_offline: AtomicBool,
     owner_offline: AtomicBool,
     reenter: AtomicU64,
     reentered: AtomicBool,
@@ -1694,6 +1695,9 @@ unsafe extern "C" fn exchange(
     len: *mut usize,
 ) -> i32 {
     let host = &mut *(ctx as *mut Host);
+    if kind == 0 && host.control.delivery_offline.load(Ordering::SeqCst) {
+        return -1;
+    }
     if kind == 1 && host.control.owner_offline.load(Ordering::SeqCst) {
         return -1;
     }
@@ -3273,6 +3277,36 @@ fn group_documents_bind_the_original_authority_and_every_commitment_field() {
 }
 
 #[test]
+fn ffi_cancel_prepared_send_and_checked_retry_blocks_revoked_peer() {
+    let _serial = SERIAL.lock().unwrap();
+    let f = Fixture::new();
+    let roots = [
+        AccountIdentity::from_seed("native.chat", &[0xA1; 64]).unwrap(),
+        AccountIdentity::from_seed("native.chat", &[0xB2; 64]).unwrap(),
+    ];
+    let devices = [
+        DeviceIdentity::generate().unwrap(),
+        DeviceIdentity::generate().unwrap(),
+    ];
+    let deployment = [0x22; 32];
+    let stmts: Vec<_> = (0..2)
+        .map(|i| {
+            roots[i]
+                .statement(deployment, None, vec![devices[i].authorization()])
+                .unwrap()
+        })
+        .collect();
+    let audience = json!({
+        "kind": "direct",
+        "application": "native.chat",
+        "deployment": hex::encode(deployment),
+        "accounts": [hex::encode(roots[0].account_id()), hex::encode(roots[1].account_id())]
+    });
+    let a = f.opened(f.create(0, audience.clone()));
+    let b = f.opened(f.create(1, audience));
+}
+
+#[test]
 fn ffi_seed_free_create_device_authorizes_and_revokes_without_touching_seed() {
     let _serial = SERIAL.lock().unwrap();
     let f = Fixture::new();
@@ -3417,6 +3451,90 @@ fn ffi_purge_message_and_through_preserve_cursors_and_protocol_state() {
     ok(a, json!({"op":"change_members","members":ids,"policy":{"kind":"none"}}));
     ok(b, json!({"op":"sync"}));
 
+    close(b);
+    close(a);
+}
+
+#[test]
+fn ffi_purge_message_and_through_preserve_cursors_and_protocol_state() {
+    let _serial = SERIAL.lock().unwrap();
+    let f = Fixture::new();
+    let a = f.opened(f.create(0, json!({"kind":"group"})));
+    let b = f.opened(f.create(1, json!({"kind":"group"})));
+    let group_id = f.config.group_id();
+    let bindings: Vec<_> = (0..2)
+        .map(|i| {
+            let off_hex = offer(clients[i]);
+            let off_bytes = hex::decode(&off_hex).unwrap();
+            let off = JoinRequest::from_private_bytes(&off_bytes).unwrap();
+            let binding = devices[i]
+                .bind_group(&stmts[i], group_id, off.device_id(), &off_bytes)
+                .unwrap();
+            json!({"binding": binding, "offer": off_hex})
+        })
+        .collect();
+
+    // Prepare send 1 while delivery is offline (upload fails BEFORE reaching relay; ciphertext stays in outbox).
+    f.control.delivery_offline.store(true, Ordering::SeqCst);
+    let prepared = ok(
+        a,
+        json!({
+            "op":"send",
+            "sequence": 1,
+            "bytes": hex::encode(b"offline-prepared"),
+            "authorization": {"statements": stmts, "members": bindings}
+        }),
+    );
+    assert_eq!(prepared["upload_ok"], false);
+    assert_eq!(prepared["operation"]["upload_pending"], true);
+    let msg1_id = prepared["operation"]["message_id"].as_str().unwrap().to_string();
+
+    // Now delivery returns, BUT Bob revoked his device in revision 2!
+    f.control.delivery_offline.store(false, Ordering::SeqCst);
+    let bob_revoked = roots[1]
+        .statement(deployment, Some(&stmts[1]), vec![])
+        .unwrap();
+    let retry_revoked = call(
+        a,
+        json!({
+            "op":"send",
+            "sequence": 1,
+            "bytes": hex::encode(b"offline-prepared"),
+            "authorization": {"statements": [stmts[0].clone(), bob_revoked], "members": bindings}
+        }),
+    );
+    assert_ne!(
+        retry_revoked.0, 0,
+        "retry with revoking statement MUST fail closed without uploading!"
+    );
+
+    // Bob polls -> MUST NOT have received the blocked offline-prepared message!
+    ok(b, json!({"op":"poll"}));
+    assert!(ok(b, json!({"op":"messages","after":0,"limit":16}))["messages"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // Alice cancels the unuploaded prepared send via FFI -> clears outbox, unblocks retirement!
+    let cancelled = ok(a, json!({"op":"cancel_prepared_send","sequence":1}));
+    assert_eq!(cancelled["cancelled"], true);
+    assert_eq!(cancelled["message_id"], msg1_id);
+    assert_ne!(
+        call(a, json!({"op":"send","sequence":1,"bytes":hex::encode(b"offline-prepared")})).0,
+        0
+    );
+    ok(a, json!({"op":"retire_sends","through":1}));
+
+    close(b);
+    close(a);
+}
+
+#[test]
+fn ffi_purge_message_and_through_preserve_cursors_and_protocol_state() {
+    let _serial = SERIAL.lock().unwrap();
+    let f = Fixture::new();
+    let a = f.opened(f.create(0, json!({"kind":"group"})));
+    let b = f.opened(f.create(1, json!({"kind":"group"})));
     let s1 = ok(a, json!({"op":"send","sequence":1,"bytes":hex::encode(b"secret-1")}));
     let id1 = s1["operation"]["message_id"].as_str().unwrap().to_string();
     let s2 = ok(a, json!({"op":"send","sequence":2,"bytes":hex::encode(b"secret-2")}));
