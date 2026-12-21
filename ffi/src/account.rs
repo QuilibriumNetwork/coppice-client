@@ -249,6 +249,7 @@ impl<K: KeyStore> Account<K> {
                     }
                 }
                 root.account_id()
+            }
             Mode::CreateDevice { public_key } => {
                 if keys.read(&name)?.is_some() || keys.read(&credential)?.is_some() {
                     return Err(Error::Conflict);
@@ -269,6 +270,7 @@ impl<K: KeyStore> Account<K> {
                     ready: false,
                     retired: false,
                     introductions: introductions::Setup::Absent,
+                    creation_id: None,
                 };
                 let marker = metadata.encode()?;
                 if !keys.compare_exchange(&name, None, &marker)? {

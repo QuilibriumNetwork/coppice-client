@@ -1245,6 +1245,8 @@ fn owner_managed_accounts_require_local_consent_and_fresh_endpoints_after_remova
         f.call(&mut mailbox, 0, &confirm, NOW),
         Ok(MailboxResponse::RosterConfirmed(true))
     ));
+    // A non-empty subset containing the caller is confirmed so established
+    // devices can keep posting while a newly admitted device awaits keys.
     assert!(matches!(
         f.call(
             &mut mailbox,
@@ -1252,6 +1254,20 @@ fn owner_managed_accounts_require_local_consent_and_fresh_endpoints_after_remova
             &MailboxRequest::ConfirmRoster {
                 member: f.id(0),
                 members: vec![f.id(0)]
+            },
+            NOW
+        ),
+        Ok(MailboxResponse::RosterConfirmed(true))
+    ));
+    let mut with_unknown = vec![f.id(0), [99; 32]];
+    with_unknown.sort();
+    assert!(matches!(
+        f.call(
+            &mut mailbox,
+            0,
+            &MailboxRequest::ConfirmRoster {
+                member: f.id(0),
+                members: with_unknown
             },
             NOW
         ),
@@ -1325,4 +1341,156 @@ fn owner_managed_accounts_require_local_consent_and_fresh_endpoints_after_remova
         .unwrap();
     mailbox.observe(revoked, NOW, NOW + 300).unwrap();
     assert!(mailbox.managed_roster(NOW).unwrap().1.is_empty());
+}
+
+#[test]
+fn owner_can_pause_an_unreachable_device_and_readmit_it() {
+    let authority = TrustedAuthority::new();
+    let config = GroupConfig::new(authority.public_key(), Limits::default()).unwrap();
+    let mut f = Fixture::new(config.clone(), [31; 32]);
+    let owner = f.statements[0].account_id();
+    let guest = f.statements[1].account_id();
+    let mut scope = f.scope.clone();
+    scope.accounts = vec![owner];
+    let auth = Shared::default();
+    let queue = Shared::default();
+    let mut mailbox = EnrollmentMailbox::create_managed(
+        auth.clone(),
+        queue.clone(),
+        scope.clone(),
+        EnrollmentLimits::default(),
+    )
+    .unwrap();
+    mailbox
+        .replace_accounts(1, f.scope.accounts.clone(), NOW)
+        .unwrap();
+    f.init(&mut mailbox);
+    for i in [0, 2] {
+        let offer = f.clients[i].join_request().unwrap();
+        let binding = f.devices[i]
+            .bind_group(f.root(i), f.scope.group, f.id(i), &offer.to_private_bytes())
+            .unwrap();
+        mailbox.share_member_record(&binding, &offer, NOW).unwrap();
+    }
+    let both = mailbox.advance_managed_channel(f.id(0), None, 2, NOW).unwrap();
+    assert_eq!(both.plan.members().len(), 2);
+    assert!(mailbox.paused_members().unwrap().is_empty());
+
+    // Only an admitted device other than the owner's author can be paused.
+    assert!(mailbox.pause_member(f.id(0), f.id(0), NOW).is_err());
+    assert!(mailbox.pause_member(f.id(2), f.id(2), NOW).is_err());
+    assert!(mailbox.pause_member(f.id(0), [77; 32], NOW).is_err());
+    assert!(mailbox.readmit_member(f.id(2), NOW).is_err());
+    // A failure before the commit changes nothing.
+    auth.fail(1, None);
+    assert!(mailbox.pause_member(f.id(0), f.id(2), NOW).is_err());
+    assert!(mailbox.paused_members().unwrap().is_empty());
+    assert!(!mailbox.cohort_status(both.id).unwrap().unwrap().cancelled);
+    // A lost reply leaves the pause and the cancellation committed together.
+    auth.fail(2, None);
+    assert!(mailbox.pause_member(f.id(0), f.id(2), NOW).is_err());
+    assert_eq!(mailbox.paused_members().unwrap().len(), 1);
+    assert!(mailbox.cohort_status(both.id).unwrap().unwrap().cancelled);
+
+    let paused = mailbox.pause_member(f.id(0), f.id(2), NOW).unwrap();
+    assert_eq!(paused.len(), 1);
+    assert_eq!(paused[0].member, f.id(2));
+    assert_eq!(paused[0].account, guest);
+    // Pausing again changes nothing.
+    assert_eq!(mailbox.pause_member(f.id(0), f.id(2), NOW).unwrap().len(), 1);
+    assert!(mailbox.cohort_status(both.id).unwrap().unwrap().cancelled);
+    let (_, roster) = mailbox.managed_roster(NOW).unwrap();
+    assert_eq!(roster.iter().map(|d| d.member).collect::<Vec<_>>(), [f.id(0)]);
+    assert!(matches!(
+        f.call(
+            &mut mailbox,
+            0,
+            &MailboxRequest::ConfirmRoster { member: f.id(0), members: vec![f.id(0)] },
+            NOW
+        ),
+        Ok(MailboxResponse::RosterConfirmed(true))
+    ));
+    // A roster that still includes the paused device is rejected for both caller and paused member.
+    let mut with_paused = vec![f.id(0), f.id(2)];
+    with_paused.sort();
+    assert!(matches!(
+        f.call(
+            &mut mailbox,
+            0,
+            &MailboxRequest::ConfirmRoster { member: f.id(0), members: with_paused.clone() },
+            NOW
+        ),
+        Ok(MailboxResponse::RosterConfirmed(false))
+    ));
+    assert!(matches!(
+        f.call(
+            &mut mailbox,
+            2,
+            &MailboxRequest::ConfirmRoster { member: f.id(2), members: with_paused },
+            NOW
+        ),
+        Ok(MailboxResponse::RosterConfirmed(false))
+    ));
+    // The paused device keeps its record and private mailbox: it can collect the
+    // retirement of the cancelled work, as every returning device does first.
+    assert!(f
+        .call(
+            &mut mailbox,
+            2,
+            &MailboxRequest::Retirements { member: f.id(2), after: None, limit: 4 },
+            NOW
+        )
+        .is_ok());
+    let alone = mailbox.advance_managed_channel(f.id(0), None, 2, NOW).unwrap();
+    assert_ne!(alone.id, both.id);
+    assert_eq!(alone.plan.members(), [f.id(0)]);
+
+    // The pause is durable.
+    drop(mailbox);
+    let mut mailbox = EnrollmentMailbox::open_managed(
+        auth.clone(),
+        queue.clone(),
+        scope.clone(),
+        EnrollmentLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(mailbox.paused_members().unwrap().len(), 1);
+
+    // Readmission retires the old endpoint: it leaves the roster and loses its mailbox,
+    // and the same account device enrolls a fresh endpoint through ordinary admission.
+    let old = f.id(2);
+    assert!(mailbox.readmit_member(old, NOW).unwrap().is_empty());
+    assert!(mailbox.readmit_member(old, NOW).is_err());
+    let (_, roster) = mailbox.managed_roster(NOW).unwrap();
+    assert_eq!(roster.iter().map(|d| d.member).collect::<Vec<_>>(), [f.id(0)]);
+    assert!(f
+        .call(
+            &mut mailbox,
+            2,
+            &MailboxRequest::Retirements { member: old, after: None, limit: 4 },
+            NOW
+        )
+        .is_err());
+    f.clients[2] = Client::create(MemoryStore::default(), config).unwrap();
+    assert_ne!(f.id(2), old);
+    let offer = f.clients[2].join_request().unwrap();
+    let binding = f.devices[2]
+        .bind_group(f.root(2), f.scope.group, f.id(2), &offer.to_private_bytes())
+        .unwrap();
+    mailbox.admit(&binding, &offer, NOW).unwrap();
+    mailbox.share_member_record(&binding, &offer, NOW).unwrap();
+    let (_, roster) = mailbox.managed_roster(NOW).unwrap();
+    assert_eq!(roster.len(), 2);
+    assert!(roster.iter().any(|d| d.member == f.id(2) && d.account == guest));
+    let again = mailbox.advance_managed_channel(f.id(0), None, 2, NOW).unwrap();
+    assert_eq!(again.plan.members().len(), 2);
+
+    // Removing the account clears a pause; nothing paused survives removal.
+    mailbox.pause_member(f.id(0), f.id(2), NOW).unwrap();
+    mailbox.replace_accounts(2, vec![owner], NOW).unwrap();
+    assert!(mailbox.paused_members().unwrap().is_empty());
+    drop(mailbox);
+    let mailbox =
+        EnrollmentMailbox::open_managed(auth, queue, scope, EnrollmentLimits::default()).unwrap();
+    assert!(mailbox.paused_members().unwrap().is_empty());
 }

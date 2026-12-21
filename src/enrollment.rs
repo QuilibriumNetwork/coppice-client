@@ -115,6 +115,10 @@ struct Member {
     shared: Option<MemberRecord>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     removed: bool,
+    /// Left out of receiving-key rounds by the owner while unreachable. The
+    /// account stays allowed and the device keeps its record and mailbox.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    paused: bool,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -228,6 +232,7 @@ impl State {
                 || !roots.contains(&m.account)
                 || !members.insert(m.member)
                 || (m.removed && (self.access.is_none() || m.shared.is_some()))
+                || (m.paused && (m.removed || self.access.is_none() || m.shared.is_none()))
                 || (!m.removed
                     && (self.accounts().binary_search(&m.account).is_err()
                         || !devices.insert((m.account, m.device))))
@@ -551,6 +556,7 @@ impl<A: Store, Q: Store> EnrollmentMailbox<A, Q> {
                 device: binding.device,
                 shared: None,
                 removed: false,
+                paused: false,
             });
         }
         s.clock = now;
@@ -639,7 +645,14 @@ impl<A: Store, Q: Store> EnrollmentMailbox<A, Q> {
                     return Err(Error::Unauthorized);
                 }
                 let (_, admitted) = self.managed_roster(now)?;
-                wire::roster_confirmed(admitted.iter().map(|d| d.member).eq(members))
+                // A delivery membership may trail the owner's roster only while a newly
+                // enrolled device has not supplied its receiving keys yet. Any non-empty
+                // subset containing the caller never reaches a removed, paused, or revoked
+                // device because managed_roster excludes all three.
+                let allowed: BTreeSet<Id> = admitted.into_iter().map(|d| d.member).collect();
+                wire::roster_confirmed(
+                    !members.is_empty() && members.iter().all(|id| allowed.contains(id)),
+                )
             }
             MailboxRequest::MemberRecord { member, subject } => {
                 if s.member(member, now)?.shared.is_none() {

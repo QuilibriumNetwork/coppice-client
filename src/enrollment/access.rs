@@ -101,7 +101,7 @@ impl<A: Store, Q: Store> EnrollmentMailbox<A, Q> {
         for member in state
             .members
             .iter()
-            .filter(|m| !m.removed && m.shared.is_some())
+            .filter(|m| !m.removed && !m.paused && m.shared.is_some())
         {
             let statement = state.head(member.account, now)?;
             if statement.device(&member.device).is_some() {
@@ -275,6 +275,7 @@ impl<A: Store, Q: Store> EnrollmentMailbox<A, Q> {
         for member in &mut state.members {
             if !member.removed && next.accounts.binary_search(&member.account).is_err() {
                 member.removed = true;
+                member.paused = false;
                 member.shared = None;
                 removed.insert(member.member);
             }
@@ -294,5 +295,82 @@ impl<A: Store, Q: Store> EnrollmentMailbox<A, Q> {
         Self::commit(&mut self.auth, Some(revision), &state)?;
         self.cleanup_cancellations(now)?;
         Ok(next)
+    }
+
+    /// Leave one admitted device out of later receiving-key rounds while it is
+    /// unreachable, so the rest of the audience can advance without it. Its
+    /// account stays allowed, and the device keeps its member record and private
+    /// mailbox, so `readmit_member` restores it to the roster; until then it
+    /// receives no new channel keys. Unfinished work that includes it is
+    /// cancelled in the same commit. The owner's author device cannot be paused.
+    /// Returns the paused devices.
+    pub fn pause_member(&mut self, author: Id, member: Id, now: u64) -> Result<Vec<AdmittedDevice>> {
+        let (revision, mut state) = self.load()?;
+        state.time(now)?;
+        if state.access.is_none() || member == author {
+            return Err(Error::Unauthorized);
+        }
+        if !state.members.iter().any(|m| {
+            !m.removed && !m.paused && m.member == author && m.account == self.scope.accounts[0]
+        }) {
+            return Err(Error::Unauthorized);
+        }
+        let target = state
+            .members
+            .iter_mut()
+            .find(|m| !m.removed && m.member == member && m.shared.is_some())
+            .ok_or(Error::Unauthorized)?;
+        if !target.paused {
+            target.paused = true;
+            cohorts::cancel_removed(&mut state, &BTreeSet::from([member]))?;
+            state.clock = now;
+            Self::commit(&mut self.auth, Some(revision), &state)?;
+            self.cleanup_cancellations(now)?;
+        }
+        self.paused_members()
+    }
+
+    /// Let a paused device back in. A device left out of a round cannot rejoin later
+    /// rounds with its old endpoint, so this retires the paused member record: the
+    /// old endpoint loses its private mailbox, and the same account device can enroll
+    /// a fresh endpoint through the ordinary admission. The account stays allowed.
+    /// Returns the devices still paused.
+    pub fn readmit_member(&mut self, member: Id, now: u64) -> Result<Vec<AdmittedDevice>> {
+        let (revision, mut state) = self.load()?;
+        state.time(now)?;
+        if state.access.is_none() {
+            return Err(Error::Unauthorized);
+        }
+        let target = state
+            .members
+            .iter_mut()
+            .find(|m| !m.removed && m.member == member && m.paused)
+            .ok_or(Error::Unauthorized)?;
+        target.paused = false;
+        target.removed = true;
+        target.shared = None;
+        cohorts::cancel_removed(&mut state, &BTreeSet::from([member]))?;
+        state.clock = now;
+        Self::commit(&mut self.auth, Some(revision), &state)?;
+        self.cleanup_cancellations(now)?;
+        self.paused_members()
+    }
+
+    /// The devices the owner has paused, in member order.
+    pub fn paused_members(&self) -> Result<Vec<AdmittedDevice>> {
+        let (_, state) = self.load()?;
+        state.access.as_ref().ok_or(Error::Unauthorized)?;
+        let mut devices: Vec<_> = state
+            .members
+            .iter()
+            .filter(|m| !m.removed && m.paused)
+            .map(|m| AdmittedDevice {
+                member: m.member,
+                account: m.account,
+                device: m.device,
+            })
+            .collect();
+        devices.sort_unstable_by_key(|d| d.member);
+        Ok(devices)
     }
 }

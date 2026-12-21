@@ -378,3 +378,73 @@ export async function unlockDataKey(pool, masterKeys, { directory = '/coppice' }
   pool.writeWhole(path, record);
   return key;
 }
+
+// Owner approvals the page granted, and denied proposals awaiting its review, sealed with
+// AES-256-GCM under the same non-extractable master key, so a tab that takes over as leader
+// continues where the previous leader stopped. Nothing is kept in the clear.
+const APPROVALS_FORMAT = 1;
+const APPROVALS_CONTEXT = encoder.encode('coppice browser approvals/1');
+const APPROVALS_LIMIT = 256;
+
+export function indexedDbApprovals(masterKeys, name = 'coppice-approvals') {
+  const database = () => new Promise((resolve, reject) => {
+    const request = indexedDB.open(name, 1);
+    request.onupgradeneeded = () => request.result.createObjectStore('state');
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  const transact = async (mode, work) => {
+    const db = await database();
+    try {
+      return await new Promise((resolve, reject) => {
+        const tx = db.transaction('state', mode, { durability: 'strict' });
+        const request = work(tx.objectStore('state'));
+        tx.oncomplete = () => resolve(request.result);
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error);
+      });
+    } finally {
+      db.close();
+    }
+  };
+  const empty = () => ({ approved: [], awaiting: [] });
+  return {
+    /** The saved state; an unreadable record (another master key, damage) reads as empty. */
+    async load() {
+      const record = await transact('readonly', (store) => store.get('sealed'));
+      const master = await masterKeys.load();
+      if (!(record instanceof Uint8Array) || !master) return empty();
+      try {
+        if (record.length < 1 + 12 + 16 || record[0] !== APPROVALS_FORMAT) return empty();
+        const clear = await crypto.subtle.decrypt(
+          { name: 'AES-GCM', iv: record.subarray(1, 13), additionalData: APPROVALS_CONTEXT, tagLength: 128 },
+          master, record.subarray(13));
+        const value = JSON.parse(new TextDecoder().decode(clear));
+        const strings = (list) => (Array.isArray(list) ? list : []);
+        return {
+          approved: strings(value.approved).filter((key) => typeof key === 'string').slice(-APPROVALS_LIMIT),
+          awaiting: strings(value.awaiting).filter((p) => p && typeof p === 'object').slice(-32),
+        };
+      } catch {
+        return empty();
+      }
+    },
+    /** Replace the saved state with `approved` (intent keys) and `awaiting` (proposals). */
+    async save({ approved, awaiting }) {
+      const master = await masterKeys.load();
+      if (!master) throw new Error('coppice_key_missing');
+      const clear = encoder.encode(JSON.stringify({
+        approved: [...approved].slice(-APPROVALS_LIMIT),
+        awaiting: [...awaiting].slice(-32),
+      }));
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const sealed = new Uint8Array(await crypto.subtle.encrypt(
+        { name: 'AES-GCM', iv, additionalData: APPROVALS_CONTEXT, tagLength: 128 }, master, clear));
+      const record = new Uint8Array(1 + 12 + sealed.length);
+      record[0] = APPROVALS_FORMAT;
+      record.set(iv, 1);
+      record.set(sealed, 13);
+      await transact('readwrite', (store) => store.put(record, 'sealed'));
+    },
+  };
+}

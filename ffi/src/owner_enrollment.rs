@@ -4,7 +4,7 @@ use crate::{
     wire::{Bytes, Identifier, Reply},
 };
 use coppice_client::{
-    enrollment::{CohortProgress, EnrollmentMailbox, EnrollmentScope, PublicationTask},
+    enrollment::{AdmittedDevice, CohortProgress, EnrollmentMailbox, EnrollmentScope, PublicationTask},
     identity::{AccountStatement, GroupDeviceBinding},
     EnrollmentLimits, Error, Id, InventoryPlan, JoinRequest, KeyStore, KeyStoreWitness,
     PrivateEnrollment, Result, SqliteStore,
@@ -57,6 +57,14 @@ pub enum Command {
         expected: u64,
         accounts: Vec<Identifier>,
     },
+    PauseMember {
+        author: Identifier,
+        member: Identifier,
+    },
+    ReadmitMember {
+        member: Identifier,
+    },
+    PausedMembers,
     AccountStatus {
         account: Identifier,
     },
@@ -276,6 +284,11 @@ impl<K: KeyStore> Mailbox<K> {
                 })).collect();
                 json!({"revision":revision,"members":members})
             }
+            Command::PauseMember { author, member } => {
+                paused(self.inner.pause_member(author.0, member.0, now)?)
+            }
+            Command::ReadmitMember { member } => paused(self.inner.readmit_member(member.0, now)?),
+            Command::PausedMembers => paused(self.inner.paused_members()?),
             Command::ReplaceAccounts {
                 expected,
                 accounts: roots,
@@ -387,6 +400,12 @@ impl<K: KeyStore> Mailbox<K> {
 }
 fn accounts(value: coppice_client::enrollment::EnrollmentAccounts) -> serde_json::Value {
     json!({"revision":value.revision,"accounts":value.accounts.into_iter().map(Identifier).collect::<Vec<_>>()})
+}
+fn paused(devices: Vec<AdmittedDevice>) -> serde_json::Value {
+    let members: Vec<_> = devices.into_iter().map(|d| json!({
+        "member": Identifier(d.member), "account": Identifier(d.account), "device": Identifier(d.device)
+    })).collect();
+    json!({"paused":members})
 }
 fn cohort(progress: CohortProgress) -> serde_json::Value {
     json!({"id":Identifier(progress.id),"plan":Bytes(Zeroizing::new(progress.plan.to_private_bytes())),"members":progress.plan.members().iter().copied().map(Identifier).collect::<Vec<_>>(),"tickets":progress.tickets,"total":progress.total,"completed":progress.completed,"cancelled":progress.cancelled,"current":progress.current,"waiting":progress.waiting.into_iter().map(Identifier).collect::<Vec<_>>()})

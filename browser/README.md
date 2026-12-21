@@ -52,6 +52,7 @@ cd client
 node tests/client.mjs ../../build/browser/coppice-client.wasm
 node tests/browser.mjs ../../build/browser/coppice-client.wasm       # headless Chrome
 node tests/browser-tabs.mjs ../../build/browser/coppice-client.wasm  # several Chrome tabs
+node tests/browser-approvals.mjs ../../build/browser/coppice-client.wasm  # approvals across a handover
 node tests/owner-host.mjs ../../build/browser/coppice-client.wasm    # relay owner hosting
 node tests/browser-owner-host.mjs ../../build/browser/coppice-client.wasm  # owner hosting in Chrome
 node tests/dev-server.mjs ../../build/browser/coppice-client.wasm    # needs a running local stack

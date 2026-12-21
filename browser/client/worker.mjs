@@ -16,7 +16,7 @@
 // instead of reaching a different handle. A leader closes the handles a tab opened when that
 // tab goes away.
 import { openCoppiceClient } from './coppice-client.mjs';
-import { SyncFilePool, indexedDbMasterKeys, opfsBackend } from './storage.mjs';
+import { SyncFilePool, indexedDbApprovals, indexedDbMasterKeys, opfsBackend } from './storage.mjs';
 import { relayRoutes, xhrTransport } from './transport.mjs';
 
 const SDK_METHODS = new Set(['request', 'capabilities', 'probe', 'identity', 'open', 'call', 'accountRequest', 'ownerRpc', 'close']);
@@ -36,18 +36,33 @@ const pending = new Map(); // follower requests awaiting a reply
 let nextRequest = 1;
 const owners = new Map(); // raw handle -> tab that opened it
 const watched = new Set();
-// Owner proposals approved after a page's own consent flow, held by the leader, and the
-// denied proposals awaiting that review (bounded; lost at handover, like approvals). An
-// approval binds every field of the decision except its signed `request` bytes: a retried
-// membership proposal is signed again, and Falcon signatures are randomized.
+// Owner proposals approved after a page's own consent flow, and the denied proposals
+// awaiting that review (both bounded). The leader keeps them sealed under the master key, so
+// the tab that takes over after a handover continues with them. An approval binds every
+// field of the decision except its signed `request` bytes: a retried membership proposal is
+// signed again, and Falcon signatures are randomized.
 const approved = new Set();
 const awaiting = new Map();
 const intent = (proposal) => JSON.stringify({ ...proposal, request: undefined });
+let approvalStore = null;
+let saving = Promise.resolve();
+
+/** Save the current approvals in order; a failed save is retried with the next change. */
+function persistApprovals() {
+  const store = approvalStore;
+  if (!store) return saving;
+  const state = { approved: [...approved], awaiting: [...awaiting.values()] };
+  saving = saving.then(() => store.save(state)).catch(() => undefined);
+  return saving;
+}
 
 function decide(proposal) {
   const key = intent(proposal);
   if (approved.has(key)) return true;
-  if (awaiting.size < 32) awaiting.set(key, proposal);
+  if (awaiting.size < 32 && !awaiting.has(key)) {
+    awaiting.set(key, proposal);
+    persistApprovals();
+  }
   return false;
 }
 
@@ -103,10 +118,15 @@ async function lead() {
     exchange = options.transport === 'atomics'
       ? await (await import('./atomics.mjs')).atomicsTransport(table)
       : xhrTransport(table);
-    client = await openCoppiceClient({
-      module, pool, masterKeys: indexedDbMasterKeys(options.keyring ?? 'coppice-keyring'), transport: exchange,
-      authorize: decide,
-    });
+    const masterKeys = indexedDbMasterKeys(options.keyring ?? 'coppice-keyring');
+    client = await openCoppiceClient({ module, pool, masterKeys, transport: exchange, authorize: decide });
+    // Continue with the approvals and reviews the previous leader saved.
+    approvalStore = indexedDbApprovals(masterKeys, `${options.keyring ?? 'coppice-keyring'}-approvals`);
+    const saved = await approvalStore.load();
+    approved.clear();
+    awaiting.clear();
+    for (const key of saved.approved) approved.add(key);
+    for (const proposal of saved.awaiting) awaiting.set(intent(proposal), proposal);
   } catch (error) {
     // Release the exclusive handles so another tab can try.
     pool.close();
@@ -148,8 +168,11 @@ async function serve(method, args, from) {
   watch(from);
   if (method === 'approve') {
     const key = intent(args[0]);
+    approved.delete(key);
     approved.add(key);
+    while (approved.size > 256) approved.delete(approved.values().next().value);
     awaiting.delete(key);
+    await persistApprovals();
     return true;
   }
   if (method === 'approvals') return [...awaiting.values()];

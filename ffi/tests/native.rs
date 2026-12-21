@@ -3304,8 +3304,10 @@ fn ffi_resume_create_recovers_every_interrupted_store_and_preflights_limits() {
 
     // 1. UPSTREAM-L01: Endpoint::open(Create) rejects oversized message_bytes (1 MiB + 1)
     //    BEFORE writing any KeyStore metadata or SQLite DB!
-    let mut big_limits = Limits::default();
-    big_limits.message_bytes = 1024 * 1024 + 1;
+    let big_limits = Limits {
+        message_bytes: 1024 * 1024 + 1,
+        ..Limits::default()
+    };
     let big_cfg = GroupConfig::new(f.owner.lock().unwrap().public_key(), big_limits).unwrap();
     let mut bad_ep = f.create(0, json!({"kind":"group"}));
     bad_ep["mode"]["bootstrap"] = json!(hex::encode(big_cfg.to_secret_bytes().unwrap().as_slice()));
@@ -3457,36 +3459,6 @@ fn ffi_resume_create_recovers_every_interrupted_store_and_preflights_limits() {
 }
 
 #[test]
-fn ffi_cancel_prepared_send_and_checked_retry_blocks_revoked_peer() {
-    let _serial = SERIAL.lock().unwrap();
-    let f = Fixture::new();
-    let roots = [
-        AccountIdentity::from_seed("native.chat", &[0xA1; 64]).unwrap(),
-        AccountIdentity::from_seed("native.chat", &[0xB2; 64]).unwrap(),
-    ];
-    let devices = [
-        DeviceIdentity::generate().unwrap(),
-        DeviceIdentity::generate().unwrap(),
-    ];
-    let deployment = [0x22; 32];
-    let stmts: Vec<_> = (0..2)
-        .map(|i| {
-            roots[i]
-                .statement(deployment, None, vec![devices[i].authorization()])
-                .unwrap()
-        })
-        .collect();
-    let audience = json!({
-        "kind": "direct",
-        "application": "native.chat",
-        "deployment": hex::encode(deployment),
-        "accounts": [hex::encode(roots[0].account_id()), hex::encode(roots[1].account_id())]
-    });
-    let a = f.opened(f.create(0, audience.clone()));
-    let b = f.opened(f.create(1, audience));
-}
-
-#[test]
 fn ffi_seed_free_create_device_authorizes_and_revokes_without_touching_seed() {
     let _serial = SERIAL.lock().unwrap();
     let f = Fixture::new();
@@ -3588,11 +3560,33 @@ fn ffi_seed_free_create_device_authorizes_and_revokes_without_touching_seed() {
 }
 
 #[test]
-fn ffi_purge_message_and_through_preserve_cursors_and_protocol_state() {
+fn ffi_cancel_prepared_send_and_checked_retry_blocks_revoked_peer() {
     let _serial = SERIAL.lock().unwrap();
     let f = Fixture::new();
-    let a = f.opened(f.create(0, json!({"kind":"group"})));
-    let b = f.opened(f.create(1, json!({"kind":"group"})));
+    let roots = [
+        AccountIdentity::from_seed("native.chat", &[0xA1; 64]).unwrap(),
+        AccountIdentity::from_seed("native.chat", &[0xB2; 64]).unwrap(),
+    ];
+    let devices = [
+        DeviceIdentity::generate().unwrap(),
+        DeviceIdentity::generate().unwrap(),
+    ];
+    let deployment = [0x22; 32];
+    let stmts: Vec<_> = (0..2)
+        .map(|i| {
+            roots[i]
+                .statement(deployment, None, vec![devices[i].authorization()])
+                .unwrap()
+        })
+        .collect();
+    let audience = json!({
+        "kind": "direct",
+        "application": "native.chat",
+        "deployment": hex::encode(deployment),
+        "accounts": [hex::encode(roots[0].account_id()), hex::encode(roots[1].account_id())]
+    });
+    let a = f.opened(f.create(0, audience.clone()));
+    let b = f.opened(f.create(1, audience));
     let clients = [a, b];
     let ids: Vec<String> = clients.iter().map(|h| member(*h)).collect();
     let plan = ok(a, json!({"op":"plan_inventory","members":ids}));
@@ -3631,16 +3625,6 @@ fn ffi_purge_message_and_through_preserve_cursors_and_protocol_state() {
     ok(a, json!({"op":"change_members","members":ids,"policy":{"kind":"none"}}));
     ok(b, json!({"op":"sync"}));
 
-    close(b);
-    close(a);
-}
-
-#[test]
-fn ffi_purge_message_and_through_preserve_cursors_and_protocol_state() {
-    let _serial = SERIAL.lock().unwrap();
-    let f = Fixture::new();
-    let a = f.opened(f.create(0, json!({"kind":"group"})));
-    let b = f.opened(f.create(1, json!({"kind":"group"})));
     let group_id = f.config.group_id();
     let bindings: Vec<_> = (0..2)
         .map(|i| {
@@ -3715,6 +3699,44 @@ fn ffi_purge_message_and_through_preserve_cursors_and_protocol_state() {
     let f = Fixture::new();
     let a = f.opened(f.create(0, json!({"kind":"group"})));
     let b = f.opened(f.create(1, json!({"kind":"group"})));
+    let clients = [a, b];
+    let ids: Vec<String> = clients.iter().map(|h| member(*h)).collect();
+    let plan = ok(a, json!({"op":"plan_inventory","members":ids}));
+    for producer in &ids {
+        for publisher in plan["publishers"].as_array().unwrap() {
+            let p_idx = ids
+                .iter()
+                .position(|m| m == publisher.as_str().unwrap())
+                .unwrap();
+            let offers: Vec<_> = clients.iter().map(|h| offer(*h)).collect();
+            let prov = ok(
+                clients[p_idx],
+                json!({
+                    "op":"provision_inventory",
+                    "plan":plan["plan"],
+                    "offers":offers,
+                    "producer":producer,
+                    "tickets":4
+                }),
+            );
+            for item in prov["deliveries"].as_array().unwrap() {
+                let r_idx = ids
+                    .iter()
+                    .position(|m| m == item["recipient"].as_str().unwrap())
+                    .unwrap();
+                ok(
+                    clients[r_idx],
+                    json!({"op":"accept_inventory","requests":[item["request"]]}),
+                );
+            }
+            for h in clients {
+                ok(h, json!({"op":"poll"}));
+            }
+        }
+    }
+    ok(a, json!({"op":"change_members","members":ids,"policy":{"kind":"none"}}));
+    ok(b, json!({"op":"sync"}));
+
     let s1 = ok(a, json!({"op":"send","sequence":1,"bytes":hex::encode(b"secret-1")}));
     let id1 = s1["operation"]["message_id"].as_str().unwrap().to_string();
     let s2 = ok(a, json!({"op":"send","sequence":2,"bytes":hex::encode(b"secret-2")}));
