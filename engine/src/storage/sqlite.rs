@@ -176,6 +176,37 @@ impl Drop for Message {
     }
 }
 
+fn current_message_seq(transaction: &Transaction<'_>) -> Result<i64> {
+    let stored: i64 = match transaction
+        .query_row(
+            "SELECT value FROM metadata WHERE name='message_seq'",
+            [],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .optional()
+        .map_err(storage)?
+    {
+        Some(bytes) => i64::from_be_bytes(bytes.as_slice().try_into().map_err(|_| Error::State)?),
+        None => 0,
+    };
+    let max_rowid: i64 = transaction
+        .query_row("SELECT COALESCE(MAX(rowid), 0) FROM messages", [], |row| {
+            row.get(0)
+        })
+        .map_err(storage)?;
+    Ok(stored.max(max_rowid))
+}
+
+fn store_message_seq(transaction: &Transaction<'_>, seq: i64) -> Result<()> {
+    transaction
+        .execute(
+            "INSERT OR REPLACE INTO metadata(name,value) VALUES('message_seq',?1)",
+            [seq.to_be_bytes().as_slice()],
+        )
+        .map_err(storage)?;
+    Ok(())
+}
+
 fn write_messages(
     transaction: &Transaction<'_>,
     database: &Id,
@@ -183,7 +214,22 @@ fn write_messages(
     next: u64,
     messages: &[ReceivedMessage<'_>],
 ) -> Result<()> {
+    if messages.is_empty() {
+        return Ok(());
+    }
+    let mut seq = current_message_seq(transaction)?;
+    let mut wrote = false;
     for message in messages {
+        let exists: bool = transaction
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE id=?1 AND historical=?2)",
+                params![message.id.as_slice(), message.historical],
+                |row| row.get(0),
+            )
+            .map_err(storage)?;
+        if exists {
+            continue;
+        }
         let id_bytes = if message.original_id.is_some() { 32 } else { 0 };
         let sequence_bytes = if message.era_sequence.is_some() { 8 } else { 0 };
         let metadata_bytes = id_bytes + sequence_bytes;
@@ -223,12 +269,24 @@ fn write_messages(
             &Zeroizing::new(value.encode()),
             &message_ad(database, &message.id, message.historical, next),
         )?;
+        seq = seq.checked_add(1).ok_or(Error::Limit)?;
         transaction
             .execute(
-                "INSERT OR IGNORE INTO messages(id,historical,revision,nonce,ciphertext) VALUES(?1,?2,?3,?4,?5)",
-                params![message.id.as_slice(), message.historical, revision(next)?, nonce.as_slice(), cipher],
+                "INSERT INTO messages(rowid,id,historical,revision,nonce,ciphertext) VALUES(?1,?2,?3,?4,?5,?6)",
+                params![
+                    seq,
+                    message.id.as_slice(),
+                    message.historical,
+                    revision(next)?,
+                    nonce.as_slice(),
+                    cipher
+                ],
             )
             .map_err(storage)?;
+        wrote = true;
+    }
+    if wrote {
+        store_message_seq(transaction, seq)?;
     }
     Ok(())
 }
@@ -541,6 +599,51 @@ impl<W: RollbackWitness> SqliteStore<W> {
             .transpose()
     }
 
+    /// Permanently delete one locally retained witnessed application message `(id, historical)`
+    /// while preserving monotonic `message_page` cursors and leaving protocol snapshots untouched.
+    pub fn purge_message(&mut self, id: Id, historical: bool) -> Result<bool> {
+        let anchor = self.current_anchor()?.ok_or(Error::State)?;
+        let anchored_rev = revision(anchor.revision)?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        let seq = current_message_seq(&tx)?;
+        store_message_seq(&tx, seq)?;
+        let removed = tx
+            .execute(
+                "DELETE FROM messages WHERE id=?1 AND historical=?2 AND revision<=?3",
+                params![id.as_slice(), historical, anchored_rev],
+            )
+            .map_err(storage)?;
+        tx.commit().map_err(storage)?;
+        Ok(removed > 0)
+    }
+
+    /// Permanently delete locally retained witnessed application messages with cursor `<= through`
+    /// while preserving monotonic `message_page` cursors and leaving protocol snapshots untouched.
+    pub fn purge_messages_through(&mut self, through: i64) -> Result<u64> {
+        if through <= 0 {
+            return Err(Error::Limit);
+        }
+        let anchor = self.current_anchor()?.ok_or(Error::State)?;
+        let anchored_rev = revision(anchor.revision)?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        let seq = current_message_seq(&tx)?;
+        store_message_seq(&tx, seq)?;
+        let removed = tx
+            .execute(
+                "DELETE FROM messages WHERE rowid<=?1 AND revision<=?2",
+                params![through, anchored_rev],
+            )
+            .map_err(storage)?;
+        tx.commit().map_err(storage)?;
+        Ok(removed as u64)
+    }
+
     fn read_message(&self, row: &rusqlite::Row<'_>) -> Result<(i64, StoredMessage)> {
         let cursor = row.get(0).map_err(storage)?;
         let id: Vec<u8> = row.get(1).map_err(storage)?;
@@ -789,6 +892,12 @@ impl<W: RollbackWitness> Store for SqliteStore<W> {
             .compare_exchange(Some(old_revision), next_anchor.clone())?;
         self.keep_anchor(next_anchor);
         Ok(())
+    }
+    fn purge_message(&mut self, id: Id, historical: bool) -> Result<bool> {
+        SqliteStore::purge_message(self, id, historical)
+    }
+    fn purge_messages_through(&mut self, through: i64) -> Result<u64> {
+        SqliteStore::purge_messages_through(self, through)
     }
 }
 

@@ -311,3 +311,82 @@ fn changed_fields_reuse_only_identical_chunks_and_retire_superseded_chunk_keys()
     let store = SqliteStore::open(&path, witness, [7; 32]).unwrap();
     assert_eq!(store.load().unwrap().unwrap().bytes.as_slice(), data);
 }
+
+#[test]
+fn purge_messages_preserves_monotonic_cursors_and_witness_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("purge-test");
+    let witness = MemoryWitness::default();
+    let mut store = SqliteStore::open(&path, witness.clone(), [9; 32]).unwrap();
+
+    let id1 = [0x11; 32];
+    let id2 = [0x22; 32];
+    let id3 = [0x33; 32];
+    let sender = [0xAA; 32];
+    let era = [0xBB; 32];
+
+    let msg = |id, historical, plaintext: &'static [u8]| ReceivedMessage {
+        id,
+        sender,
+        era,
+        era_sequence: None,
+        retained: false,
+        historical,
+        original_id: None,
+        plaintext,
+    };
+
+    store
+        .commit(
+            None,
+            Snapshot {
+                revision: 1,
+                bytes: vec![1, 2, 3].into(),
+            },
+            &[
+                msg(id1, false, b"live-secret-one"),
+                msg(id1, true, b"hist-secret-one"),
+                msg(id2, false, b"live-secret-two"),
+            ],
+        )
+        .unwrap();
+
+    let (cursor1, page1) = store.message_page(0, 16).unwrap();
+    assert_eq!(page1.len(), 3);
+    assert_eq!(cursor1, 3);
+
+    // Purging live id1 leaves historical id1 intact.
+    assert!(store.purge_message(id1, false).unwrap());
+    assert!(!store.purge_message(id1, false).unwrap());
+    assert!(store.live_message(id1).unwrap().is_none());
+    let (_, after_single) = store.message_page(0, 16).unwrap();
+    assert_eq!(after_single.len(), 2);
+    assert!(after_single.iter().any(|m| m.id == id1 && m.historical));
+
+    // Purging through cursor1 empties all witnessed rows; inserting id3 MUST get rowid > cursor1!
+    assert_eq!(store.purge_messages_through(cursor1).unwrap(), 2);
+    assert!(store.message_page(0, 16).unwrap().1.is_empty());
+    assert!(store.purge_messages_through(0).is_err());
+
+    store
+        .commit(
+            Some(1),
+            Snapshot {
+                revision: 2,
+                bytes: vec![4, 5, 6].into(),
+            },
+            &[msg(id3, false, b"after-full-purge")],
+        )
+        .unwrap();
+
+    let (cursor2, page2) = store.message_page(cursor1, 16).unwrap();
+    assert_eq!(page2.len(), 1, "monotonic cursor must never skip newly arrived messages after full purge");
+    assert_eq!(page2[0].id, id3);
+    assert!(cursor2 > cursor1, "cursor2={cursor2} must exceed cursor1={cursor1}");
+
+    // Snapshot & witness remain completely intact across reopen.
+    drop(store);
+    let reopened = SqliteStore::open(&path, witness, [9; 32]).unwrap();
+    assert_eq!(reopened.load().unwrap().unwrap().revision, 2);
+    assert_eq!(reopened.message_page(0, 16).unwrap().1.len(), 1);
+}
