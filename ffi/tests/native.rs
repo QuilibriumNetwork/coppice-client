@@ -3304,6 +3304,115 @@ fn ffi_cancel_prepared_send_and_checked_retry_blocks_revoked_peer() {
     });
     let a = f.opened(f.create(0, audience.clone()));
     let b = f.opened(f.create(1, audience));
+}
+
+#[test]
+fn ffi_seed_free_create_device_authorizes_and_revokes_without_touching_seed() {
+    let _serial = SERIAL.lock().unwrap();
+    let f = Fixture::new();
+    let seed = "42".repeat(64);
+    let deployment = "11".repeat(32);
+
+    // 1. Primary device creates account with seed and enrolls revision 1.
+    let (primary, s1, p_info) = f.open_account(json!({
+        "version": 1,
+        "path": f.path.join("primary_acct"),
+        "namespace": "acct-primary",
+        "application": "haydn.test.accounts",
+        "deployment": deployment,
+        "mode": {"kind": "create", "seed": seed}
+    }));
+    assert_eq!(s1, 0, "{p_info}");
+    let root_pk = p_info["ok"]["public_key"].as_str().unwrap().to_string();
+    let acct_id = p_info["ok"]["account"].as_str().unwrap().to_string();
+    let primary_auth = ok(primary, json!({"op":"status"}))["device"].clone();
+    let rev1 = ok(primary, json!({"op":"enrollment","seed":seed,"previous":null}))["statement"].clone();
+    ok(primary, json!({"op":"observe","statement":rev1}));
+
+    // Malformed public_key MUST fail closed.
+    let (_, bad_s, _) = f.open_account(json!({
+        "version": 1,
+        "path": f.path.join("bad_secondary"),
+        "namespace": "acct-bad-sec",
+        "application": "haydn.test.accounts",
+        "deployment": deployment,
+        "mode": {"kind": "create_device", "public_key": "001122"}
+    }));
+    assert_ne!(bad_s, 0);
+
+    // 2. Secondary device opens with ONLY `public_key` (NO seed!)
+    let (secondary, s2, sec_info) = f.open_account(json!({
+        "version": 1,
+        "path": f.path.join("secondary_acct"),
+        "namespace": "acct-secondary",
+        "application": "haydn.test.accounts",
+        "deployment": deployment,
+        "mode": {"kind": "create_device", "public_key": root_pk}
+    }));
+    assert_eq!(s2, 0, "{sec_info}");
+    assert_eq!(sec_info["ok"]["account"], acct_id);
+    let sec_status = ok(secondary, json!({"op":"status"}));
+    let sec_auth = sec_status["device"].clone();
+
+    // Secondary fails closed before being authorized in an observed statement.
+    assert_ne!(
+        call(secondary, json!({
+            "op":"request","statement":rev1,"method":"GET","target":"/v1/ping","body":"","timestamp":1000
+        })).0,
+        0
+    );
+
+    // 3. Primary approves secondary's AuthorizedDevice in revision 2.
+    let rev2 = ok(primary, json!({
+        "op":"change_devices",
+        "seed": seed,
+        "previous": rev1,
+        "devices": [primary_auth, sec_auth]
+    }))["statement"].clone();
+    ok(primary, json!({"op":"observe","statement":rev2}));
+
+    // 4. Secondary observes rev 2 -> can now sign authenticated requests and reopen via `existing`!
+    ok(secondary, json!({"op":"observe","statement":rev2}));
+    ok(secondary, json!({
+        "op":"request","statement":rev2,"method":"GET","target":"/v1/ping","body":"","timestamp":1000
+    }));
+    close(secondary);
+
+    let (sec_reopened, s3, _) = f.open_account(json!({
+        "version": 1,
+        "path": f.path.join("secondary_acct"),
+        "namespace": "acct-secondary",
+        "application": "haydn.test.accounts",
+        "deployment": deployment,
+        "mode": {"kind": "existing", "account": acct_id}
+    }));
+    assert_eq!(s3, 0);
+
+    // 5. Primary revokes secondary in rev 3 -> secondary observes rev 3 and fails closed!
+    let rev3 = ok(primary, json!({
+        "op":"change_devices",
+        "seed": seed,
+        "previous": rev2,
+        "devices": [primary_auth]
+    }))["statement"].clone();
+    ok(sec_reopened, json!({"op":"observe","statement":rev3}));
+    assert_ne!(
+        call(sec_reopened, json!({
+            "op":"request","statement":rev3,"method":"GET","target":"/v1/ping","body":"","timestamp":1001
+        })).0,
+        0
+    );
+
+    close(sec_reopened);
+    close(primary);
+}
+
+#[test]
+fn ffi_purge_message_and_through_preserve_cursors_and_protocol_state() {
+    let _serial = SERIAL.lock().unwrap();
+    let f = Fixture::new();
+    let a = f.opened(f.create(0, json!({"kind":"group"})));
+    let b = f.opened(f.create(1, json!({"kind":"group"})));
     let clients = [a, b];
     let ids: Vec<String> = clients.iter().map(|h| member(*h)).collect();
     let plan = ok(a, json!({"op":"plan_inventory","members":ids}));
@@ -3342,6 +3451,16 @@ fn ffi_cancel_prepared_send_and_checked_retry_blocks_revoked_peer() {
     ok(a, json!({"op":"change_members","members":ids,"policy":{"kind":"none"}}));
     ok(b, json!({"op":"sync"}));
 
+    close(b);
+    close(a);
+}
+
+#[test]
+fn ffi_purge_message_and_through_preserve_cursors_and_protocol_state() {
+    let _serial = SERIAL.lock().unwrap();
+    let f = Fixture::new();
+    let a = f.opened(f.create(0, json!({"kind":"group"})));
+    let b = f.opened(f.create(1, json!({"kind":"group"})));
     let group_id = f.config.group_id();
     let bindings: Vec<_> = (0..2)
         .map(|i| {
@@ -3408,4 +3527,67 @@ fn ffi_cancel_prepared_send_and_checked_retry_blocks_revoked_peer() {
 
     close(b);
     close(a);
+}
+
+#[test]
+fn ffi_purge_message_and_through_preserve_cursors_and_protocol_state() {
+    let _serial = SERIAL.lock().unwrap();
+    let f = Fixture::new();
+    let a = f.opened(f.create(0, json!({"kind":"group"})));
+    let b = f.opened(f.create(1, json!({"kind":"group"})));
+    let s1 = ok(a, json!({"op":"send","sequence":1,"bytes":hex::encode(b"secret-1")}));
+    let id1 = s1["operation"]["message_id"].as_str().unwrap().to_string();
+    let s2 = ok(a, json!({"op":"send","sequence":2,"bytes":hex::encode(b"secret-2")}));
+    let id2 = s2["operation"]["message_id"].as_str().unwrap().to_string();
+    ok(b, json!({"op":"poll"}));
+
+    let page = ok(b, json!({"op":"messages","after":0,"limit":16}));
+    assert_eq!(page["messages"].as_array().unwrap().len(), 2);
+    let cursor1 = page["after"].as_i64().unwrap();
+
+    // Purge single message via FFI
+    assert_eq!(ok(b, json!({"op":"purge_message","id":id1,"historical":false}))["purged"], true);
+    assert_eq!(ok(b, json!({"op":"purge_message","id":id1,"historical":false}))["purged"], false);
+    assert!(ok(b, json!({"op":"live_message","id":id1}))["message"].is_null());
+    assert!(!ok(b, json!({"op":"live_message","id":id2}))["message"].is_null());
+
+    // Purge remaining through cursor1
+    assert_eq!(ok(b, json!({"op":"purge_messages_through","through":cursor1}))["purged"], 1);
+    assert!(ok(b, json!({"op":"messages","after":0,"limit":16}))["messages"].as_array().unwrap().is_empty());
+
+    // Send a third message -> must arrive with cursor > cursor1!
+    let s3 = ok(a, json!({"op":"send","sequence":3,"bytes":hex::encode(b"after-purge-3")}));
+    let id3 = s3["operation"]["message_id"].as_str().unwrap().to_string();
+    ok(b, json!({"op":"poll"}));
+    let page2 = ok(b, json!({"op":"messages","after":cursor1,"limit":16}));
+    let msgs2 = page2["messages"].as_array().unwrap();
+    assert_eq!(msgs2.len(), 1);
+    assert_eq!(msgs2[0]["id"], id3);
+    assert!(page2["after"].as_i64().unwrap() > cursor1);
+
+    close(b);
+    close(a);
+}
+
+#[test]
+fn extensionless_database_paths_do_not_self_lock_against_lease() {
+    let _serial = SERIAL.lock().unwrap();
+    let f = Fixture::new();
+    let mut spec = f.create(0, json!({"kind":"group"}));
+    spec["path"] = json!(f.path.join("endpoint_no_ext"));
+    let (h, status, result) = f.open(spec);
+    assert_eq!(status, 0, "extensionless endpoint path must not self-lock: {result}");
+    close(h);
+
+    let policy = Arc::new(OwnerControl::default());
+    let owner_spec = json!({
+        "version": 1,
+        "path": f.path.join("owner_no_ext"),
+        "namespace": "owner-no-ext",
+        "mode": {"kind": "create"},
+        "approval_mode": "journal"
+    });
+    let (oh, ostatus, oresult) = open_owner_spec(&f, &policy, owner_spec);
+    assert_eq!(ostatus, 0, "extensionless owner path must not self-lock: {oresult}");
+    close(oh);
 }

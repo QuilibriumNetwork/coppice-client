@@ -1473,6 +1473,16 @@ impl<S: Store> Client<S> {
     pub fn storage(&self) -> &S {
         &self.store
     }
+    /// Permanently delete one locally retained application message `(id, historical)` without
+    /// altering protocol state, replay markers, ratchet counters, or pagination monotonicity.
+    pub fn purge_message(&mut self, id: Id, historical: bool) -> Result<bool> {
+        self.store.purge_message(id, historical)
+    }
+    /// Permanently delete locally retained application messages with cursor `<= through` without
+    /// altering protocol state, replay markers, ratchet counters, or pagination monotonicity.
+    pub fn purge_messages_through(&mut self, through: i64) -> Result<u64> {
+        self.store.purge_messages_through(through)
+    }
     pub(crate) fn defer_record(&mut self, bytes: &[u8]) -> Result<()> {
         let (rev, mut s) = self.load()?;
         let record = Record::decode(bytes)?;
