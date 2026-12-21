@@ -156,6 +156,10 @@ impl GroupConfig {
     pub fn group_id(&self) -> Id {
         self.group
     }
+    /// Resource limits configured for this group.
+    pub fn limits(&self) -> &Limits {
+        &self.limits
+    }
     /// Export sensitive bootstrap bytes for authenticated, encrypted initial enrollment.
     pub fn to_secret_bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
         state_codec()

@@ -4,7 +4,7 @@ use crate::{
 };
 use coppice_client::{
     records::{Change, Records},
-    Error, KeyStore, KeyStoreWitness, Result, SqliteStore,
+    Error, KeyStore, KeyStoreWitness, Result, SqliteStore, Store,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -19,10 +19,19 @@ pub struct Open {
     context: Identifier,
     mode: Mode,
 }
+fn default_true() -> bool {
+    true
+}
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Mode {
-    Create,
+    Create {
+        #[serde(default)]
+        creation_id: Option<Identifier>,
+    },
+    ResumeCreate {
+        creation_id: Identifier,
+    },
     Existing,
 }
 #[derive(Serialize, Deserialize)]
@@ -30,6 +39,10 @@ enum Mode {
 struct Metadata {
     version: u32,
     context: Identifier,
+    #[serde(default = "default_true")]
+    ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    creation_id: Option<Identifier>,
 }
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -73,22 +86,77 @@ impl<K: KeyStore> RecordStore<K> {
         let name = format!("{}/records-v1", spec.namespace);
         let prior = keys.read(&name)?;
         let records = match spec.mode {
-            Mode::Create => {
+            Mode::Create { creation_id } => {
+                if creation_id.is_some_and(|id| id.0 == [0; 32]) {
+                    return Err(Error::Malformed);
+                }
                 if prior.is_some() || crate::platform::try_exists(&spec.path).map_err(|_| Error::State)? {
                     return Err(Error::Conflict);
                 }
-                let metadata = Metadata {
+                let mut metadata = Metadata {
                     version: 1,
                     context: spec.context,
+                    ready: creation_id.is_none(),
+                    creation_id,
                 };
                 let bytes = serde_json::to_vec(&metadata).map_err(|_| Error::State)?;
                 if !keys.compare_exchange(&name, None, &bytes)? {
                     return Err(Error::Conflict);
                 }
-                Records::create(
+                let reserved_ver = if !metadata.ready {
+                    Some(keys.read(&name)?.ok_or(Error::State)?.version)
+                } else {
+                    None
+                };
+                let records = Records::create(
                     SqliteStore::open_with_key_store(&spec.path, keys.clone(), &spec.namespace)?,
                     spec.context.0,
-                )?
+                )?;
+                if let Some(ver) = reserved_ver {
+                    metadata.ready = true;
+                    let final_bytes = serde_json::to_vec(&metadata).map_err(|_| Error::State)?;
+                    if !keys.compare_exchange(&name, Some(ver), &final_bytes)? {
+                        return Err(Error::Conflict);
+                    }
+                }
+                records
+            }
+            Mode::ResumeCreate { creation_id } => {
+                if creation_id.0 == [0; 32] {
+                    return Err(Error::Malformed);
+                }
+                let prior = prior.ok_or(Error::Unauthorized)?;
+                let mut metadata: Metadata =
+                    serde_json::from_slice(&prior.secret).map_err(|_| Error::Malformed)?;
+                if metadata.version != 1
+                    || metadata.context != spec.context
+                    || metadata.creation_id != Some(creation_id)
+                {
+                    return Err(Error::Conflict);
+                }
+                if metadata.ready {
+                    if !crate::platform::is_file(&spec.path) {
+                        return Err(Error::Unauthorized);
+                    }
+                    Records::open(
+                        SqliteStore::open_with_key_store(&spec.path, keys.clone(), &spec.namespace)?,
+                        spec.context.0,
+                    )?
+                } else {
+                    let store =
+                        SqliteStore::open_with_key_store(&spec.path, keys.clone(), &spec.namespace)?;
+                    let records = if store.load()?.is_none() {
+                        Records::create(store, spec.context.0)?
+                    } else {
+                        Records::open(store, spec.context.0)?
+                    };
+                    metadata.ready = true;
+                    let final_bytes = serde_json::to_vec(&metadata).map_err(|_| Error::State)?;
+                    if !keys.compare_exchange(&name, Some(prior.version), &final_bytes)? {
+                        return Err(Error::Conflict);
+                    }
+                    records
+                }
             }
             Mode::Existing => {
                 let prior = prior.ok_or(Error::Unauthorized)?;
@@ -97,7 +165,7 @@ impl<K: KeyStore> RecordStore<K> {
                 }
                 let metadata: Metadata =
                     serde_json::from_slice(&prior.secret).map_err(|_| Error::Malformed)?;
-                if metadata.version != 1 || metadata.context != spec.context {
+                if metadata.version != 1 || metadata.context != spec.context || !metadata.ready {
                     return Err(Error::Unauthorized);
                 }
                 Records::open(
