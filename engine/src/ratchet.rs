@@ -232,7 +232,7 @@ impl Session {
                 lane.skipped.insert((lane.generation, c), (k, now));
             }
         }
-        let mut inputs = Vec::new();
+        let mut inputs = zeroize::Zeroizing::new(Vec::new());
         for id in &u.contributions {
             let event = self.contributions.get_mut(id).ok_or(Error::Missing(*id))?;
             if !event.used.insert(u.sender) {
@@ -242,7 +242,6 @@ impl Session {
             id.put(&mut inputs);
             leaf.put(&mut inputs);
         }
-        let inputs = zeroize::Zeroizing::new(inputs);
         let mut mix = crypto::hash(b"entropy mix", &[&inputs]);
         let lane = self.lanes.get_mut(&u.sender).unwrap();
         let combined = zeroize::Zeroizing::new(args(&[&lane.init.0, &mix]));

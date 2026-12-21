@@ -347,15 +347,20 @@ impl<W: RollbackWitness> SqliteStore<W> {
     /// The same message key must be supplied after restart. Only one process may open the store.
     pub fn open(path: impl AsRef<Path>, mut witness: W, message_key: [u8; 32]) -> Result<Self> {
         let path = path.as_ref();
-        let lock_path = path.with_extension("coppice-lock");
+        let mut lock_name = path.as_os_str().to_os_string();
+        lock_name.push(".sqlite-lock");
+        let lock_path = PathBuf::from(lock_name);
         #[cfg(not(target_arch = "wasm32"))]
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(lock_path)
-            .map_err(storage)?;
+        let lock = {
+            let mut options = OpenOptions::new();
+            options.create(true).truncate(false).read(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            options.open(&lock_path).map_err(storage)?
+        };
         #[cfg(not(target_arch = "wasm32"))]
         try_lock_file(&lock)?;
         #[cfg(target_arch = "wasm32")]

@@ -3349,3 +3349,26 @@ fn ffi_purge_message_and_through_preserve_cursors_and_protocol_state() {
     close(b);
     close(a);
 }
+
+#[test]
+fn extensionless_database_paths_do_not_self_lock_against_lease() {
+    let _serial = SERIAL.lock().unwrap();
+    let f = Fixture::new();
+    let mut spec = f.create(0, json!({"kind":"group"}));
+    spec["path"] = json!(f.path.join("endpoint_no_ext"));
+    let (h, status, result) = f.open(spec);
+    assert_eq!(status, 0, "extensionless endpoint path must not self-lock: {result}");
+    close(h);
+
+    let policy = Arc::new(OwnerControl::default());
+    let owner_spec = json!({
+        "version": 1,
+        "path": f.path.join("owner_no_ext"),
+        "namespace": "owner-no-ext",
+        "mode": {"kind": "create"},
+        "approval_mode": "journal"
+    });
+    let (oh, ostatus, oresult) = open_owner_spec(&f, &policy, owner_spec);
+    assert_eq!(ostatus, 0, "extensionless owner path must not self-lock: {oresult}");
+    close(oh);
+}

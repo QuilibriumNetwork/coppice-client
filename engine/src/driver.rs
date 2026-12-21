@@ -197,7 +197,12 @@ impl<S: Store, T: Transport, A: MembershipService> Driver<S, T, A> {
         }
         let mut accepted = Vec::new();
         for out in outbox {
-            self.transport.put(&out)?;
+            if let Err(err) = self.transport.put(&out) {
+                if !accepted.is_empty() {
+                    let _ = self.client.acknowledge_many(&accepted);
+                }
+                return Err(err);
+            }
             Self::account(report, out.to_bytes().len(), 0, self.options.download_bytes)?;
             accepted.push(out.id);
         }

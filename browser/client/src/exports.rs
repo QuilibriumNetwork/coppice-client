@@ -77,12 +77,19 @@ pub unsafe extern "C" fn coppice_start(
     directory: *const u8,
     directory_len: usize,
 ) -> i32 {
+    if key.is_null() || key_len != 32 {
+        return 4;
+    }
+    // Erase the caller's key before any other argument can be rejected.
     let key = unsafe { std::slice::from_raw_parts_mut(key, key_len) };
     let data_key: Option<Zeroizing<[u8; 32]>> = (*key).try_into().ok().map(Zeroizing::new);
     key.zeroize();
     let Some(data_key) = data_key else {
         return 4;
     };
+    if directory.is_null() || directory_len == 0 || directory_len > 256 {
+        return 4;
+    }
     let directory = unsafe { std::slice::from_raw_parts(directory, directory_len) };
     let Some(directory) = std::str::from_utf8(directory)
         .ok()
