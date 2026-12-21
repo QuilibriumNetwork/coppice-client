@@ -517,6 +517,13 @@ impl<S: ReplicaStore, P: ReplicaAdmission> ReplicaServer<S, P> {
     /// Keep the dependency closure of roots plus all objects younger than the minimum horizon.
     /// Roots and dependencies are group-scoped. Local retirement never becomes a global delete.
     pub fn collect(&mut self, group: Id, roots: &[Id], minimum_age: u64) -> Result<usize> {
+        struct CollectMeta {
+            ciphertext: Id,
+            selector: Id,
+            retention: Option<Id>,
+            dependencies: Vec<Id>,
+            accepted_at: u64,
+        }
         let now = self.now.max(self.store.retention_clock()?);
         let mut all = BTreeMap::new();
         let mut after = None;
@@ -524,7 +531,16 @@ impl<S: ReplicaStore, P: ReplicaAdmission> ReplicaServer<S, P> {
             let page = self.store.inventory(group, after, 256)?;
             for id in page.ids {
                 if let Some(p) = self.store.object(id)? {
-                    all.insert(id, p);
+                    all.insert(
+                        id,
+                        CollectMeta {
+                            ciphertext: p.publication.ciphertext,
+                            selector: p.publication.selector,
+                            retention: p.publication.retention,
+                            dependencies: p.publication.dependencies,
+                            accepted_at: p.accepted_at,
+                        },
+                    );
                 }
             }
             match page.next {
@@ -537,9 +553,9 @@ impl<S: ReplicaStore, P: ReplicaAdmission> ReplicaServer<S, P> {
         for (id, p) in &all {
             for key in [
                 Some(*id),
-                Some(p.publication.ciphertext),
-                Some(p.publication.selector),
-                p.publication.retention,
+                Some(p.ciphertext),
+                Some(p.selector),
+                p.retention,
             ]
             .into_iter()
             .flatten()
@@ -558,7 +574,7 @@ impl<S: ReplicaStore, P: ReplicaAdmission> ReplicaServer<S, P> {
             }
             for id in indexes.get(&key).into_iter().flatten() {
                 if keep.insert(*id) {
-                    pending.extend(all[id].publication.dependencies.iter().copied());
+                    pending.extend(all[id].dependencies.iter().copied());
                 }
             }
         }

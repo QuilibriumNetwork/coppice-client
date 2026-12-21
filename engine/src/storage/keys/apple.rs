@@ -15,6 +15,7 @@ unsafe extern "C" {
         out: *mut u8,
         capacity: usize,
         len: *mut usize,
+        version_out: *mut u8,
     ) -> i32;
     fn coppice_keychain_cas(
         service: *const u8,
@@ -64,6 +65,7 @@ impl KeyStore for AppleKeychain {
     fn read(&self, name: &str) -> Result<Option<KeyStoreValue>> {
         check(name, 0)?;
         let mut value = Zeroizing::new(vec![0; 4096]);
+        let mut version = [0u8; 32];
         let mut len = 0;
         // The native function bounds copies by capacity, releases all CF objects, and never
         // retains these borrowed pointers beyond the call.
@@ -76,6 +78,7 @@ impl KeyStore for AppleKeychain {
                 value.as_mut_ptr(),
                 value.len(),
                 &mut len,
+                version.as_mut_ptr(),
             )
         };
         match status {
@@ -85,7 +88,7 @@ impl KeyStore for AppleKeychain {
                 }
                 value.truncate(len);
                 Ok(Some(KeyStoreValue {
-                    version: digest(&value),
+                    version,
                     secret: value,
                 }))
             }
@@ -95,7 +98,7 @@ impl KeyStore for AppleKeychain {
     }
     fn compare_exchange(&mut self, name: &str, expected: Option<Id>, next: &[u8]) -> Result<bool> {
         check(name, next.len())?;
-        let hash = digest(next);
+        let token: Id = crate::crypto::random();
         let status = unsafe {
             coppice_keychain_cas(
                 self.service.as_ptr(),
@@ -105,7 +108,7 @@ impl KeyStore for AppleKeychain {
                 expected.as_ref().map_or(std::ptr::null(), |h| h.as_ptr()),
                 next.as_ptr(),
                 next.len(),
-                hash.as_ptr(),
+                token.as_ptr(),
             )
         };
         match status {
