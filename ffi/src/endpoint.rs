@@ -335,6 +335,9 @@ pub enum Command {
     },
     Retry,
     Flush,
+    Tick {
+        seconds: u64,
+    },
     RefreshKeys,
     LocalMembership,
     ObservedMembership,
@@ -1352,6 +1355,10 @@ impl<K: KeyStore, T: Transport, A: MembershipService> Endpoint<K, T, A> {
             Command::Receive { bytes } => report(self.driver.receive(&bytes.0)?),
             Command::Retry => report(self.driver.retry()?),
             Command::Flush => report(self.driver.flush()?),
+            Command::Tick { seconds } => {
+                self.driver.client_mut().tick(seconds)?;
+                json!({})
+            }
             Command::RefreshKeys => {
                 let (id, r) = self.driver.refresh_keys()?;
                 json!({"id":Identifier(id),"report":report(r)})

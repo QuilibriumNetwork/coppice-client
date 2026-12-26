@@ -534,6 +534,7 @@ the pending proposal is gone succeeds.
 | `send_operation` | `sequence` and optional expected `bytes` → persisted receipt, or null if absent. When reconciling a draft, always supply its exact bytes: an existing intent with different content conflicts. This read never prepares, uploads or advances counters. Retired sequences are refused. |
 | `abandon_send` | Permanently abandon a `sequence` only before ciphertext commitment. |
 | `retire_sends` | Inclusive `through` watermark after the host durably resolves every earlier draft, including host-only cancellations with no SDK intent. Pending preparations/uploads refuse retirement. Unused covered sequences are permanently burned; repeating an earlier watermark is idempotent. |
+| `tick` | Pass `seconds` from a clock that only goes forward, also across restarts. Keys kept for messages that never arrived are deleted after 30 minutes. Keys from before the first `tick` count as kept since 0. An earlier time than before is refused. |
 | `sync`, `poll`, `retry`, `flush`, `refresh_keys` | Bounded driver work/report. Schedule more work when reported; every network callback has a host deadline. |
 | `receive` | Opaque network `bytes` → verified engine processing/report. |
 | `messages` | Durable `after` cursor and `limit` (1–32) → verified messages and next `after`. Pages contain at most 2 MiB of plaintext. Newly saved rows include a verified `era_sequence` and `retained` flag. Linked historical rows also carry `original_id`, the authenticated live ciphertext ID. |
