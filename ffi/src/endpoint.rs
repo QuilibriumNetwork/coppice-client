@@ -334,6 +334,7 @@ pub enum Command {
         bytes: Bytes,
     },
     Retry,
+    SkipMissing,
     Flush,
     RefreshKeys,
     LocalMembership,
@@ -1017,6 +1018,7 @@ impl<K: KeyStore, T: Transport, A: MembershipService> Endpoint<K, T, A> {
                 | Command::PollDelivery
                 | Command::Receive { .. }
                 | Command::Retry
+                | Command::SkipMissing
                 | Command::ObservedMembership
                 | Command::CurrentMembership
                 | Command::ResumeChange
@@ -1351,6 +1353,7 @@ impl<K: KeyStore, T: Transport, A: MembershipService> Endpoint<K, T, A> {
             Command::PollDelivery => report(self.driver.poll_delivery()?),
             Command::Receive { bytes } => report(self.driver.receive(&bytes.0)?),
             Command::Retry => report(self.driver.retry()?),
+            Command::SkipMissing => report(self.driver.skip_missing()?),
             Command::Flush => report(self.driver.flush()?),
             Command::RefreshKeys => {
                 let (id, r) = self.driver.refresh_keys()?;
