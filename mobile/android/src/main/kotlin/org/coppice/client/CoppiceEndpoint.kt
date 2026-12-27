@@ -9,7 +9,8 @@ interface CoppiceKeyProvider {
     fun compareExchange(name:String,expected:ByteArray?,value:ByteArray):Boolean
     fun delete(name:String,expected:ByteArray):Boolean
 }
-/** kind 0 is credential-free delivery; kind 1 is already sealed governance.
+/** kind 0 is credential-free delivery; kind 1 is already sealed governance; kind 2 is several of kind 0,
+ * only when opened with "together":true (the framing is in coppice_mobile.h).
  * Authenticate the route, enforce a finite deadline, and never reenter the engine.
  */
 fun interface CoppiceByteTransport {fun exchange(kind:Int,route:ByteArray,request:ByteArray):ByteArray}

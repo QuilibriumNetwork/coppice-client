@@ -10,6 +10,7 @@ pub struct TransportCallbacks {
     /// Owned context, retained until all endpoint work has stopped.
     pub context: *mut c_void,
     /// 0 = credential-free delivery RPC; 1 = sealed owner RPC. Return 1 on success.
+    /// 2 = several of kind 0, only for an endpoint opened with `together`.
     pub exchange: unsafe extern "C" fn(
         *mut c_void,
         u32,
@@ -71,6 +72,7 @@ impl Drop for Host {
 pub struct Delivery {
     host: Rc<Host>,
     server: Id,
+    together: bool,
 }
 #[derive(Clone)]
 pub struct Governance {
@@ -84,6 +86,68 @@ impl DeliveryTransport for Delivery {
     fn exchange(&mut self, bytes: &[u8]) -> Result<Vec<u8>> {
         self.host.exchange(0, self.server, bytes)
     }
+    fn exchange_many(&mut self, requests: &[Vec<u8>]) -> Vec<Result<Vec<u8>>> {
+        let mut results = Vec::with_capacity(requests.len());
+        let mut rest = requests;
+        while let [first, more @ ..] = rest {
+            // As many as fit into one call.
+            let mut size = 4 + first.len();
+            let fitting = more.iter().take_while(|request| {
+                size += 4 + request.len();
+                size <= MAX_OUTPUT
+            });
+            let count = 1 + fitting.count();
+            if !self.together || count == 1 {
+                results.push(self.exchange(first));
+                rest = more;
+            } else {
+                match self.host.exchange(2, self.server, &frame(&rest[..count])) {
+                    Ok(answers) => results.extend(unframe(&answers, count)),
+                    Err(e) => results.push(Err(e)),
+                }
+                rest = &rest[count..];
+            }
+            if results.iter().any(Result::is_err) {
+                break;
+            }
+        }
+        results
+    }
+}
+/// Each with its length before it, four bytes, the highest first.
+fn frame(requests: &[Vec<u8>]) -> Vec<u8> {
+    let mut framed = Vec::with_capacity(requests.iter().map(|r| 4 + r.len()).sum());
+    for request in requests {
+        framed.extend((request.len() as u32).to_be_bytes());
+        framed.extend(request);
+    }
+    framed
+}
+/// The same for the answers, with a length of `u32::MAX` for a request that failed.
+fn unframe(mut answers: &[u8], count: usize) -> Vec<Result<Vec<u8>>> {
+    let mut results = Vec::with_capacity(count);
+    for _ in 0..count {
+        let Some((length, rest)) = answers.split_first_chunk() else {
+            results.push(Err(Error::Malformed));
+            return results;
+        };
+        answers = rest;
+        let length = u32::from_be_bytes(*length);
+        if length == u32::MAX {
+            results.push(Err(Error::Storage("native_transport".into())));
+            continue;
+        }
+        let Some((answer, rest)) = answers.split_at_checked(length as usize) else {
+            results.push(Err(Error::Malformed));
+            return results;
+        };
+        results.push(Ok(answer.to_vec()));
+        answers = rest;
+    }
+    if !answers.is_empty() {
+        return vec![Err(Error::Malformed)];
+    }
+    results
 }
 impl AuthorityTransport for Governance {
     fn owner_route_changed(&mut self, route: Id) -> Result<()> {
@@ -104,7 +168,7 @@ impl TransportTransfer {
     pub unsafe fn new(callbacks: TransportCallbacks) -> Self {
         Self(Some(callbacks))
     }
-    pub fn adapters(mut self, server: Id) -> (Delivery, Governance) {
+    pub fn adapters(mut self, server: Id, together: bool) -> (Delivery, Governance) {
         let host = Rc::new(Host {
             callbacks: self.0.take().expect("owned callbacks"),
             active: Cell::new(false),
@@ -113,6 +177,7 @@ impl TransportTransfer {
             Delivery {
                 host: host.clone(),
                 server,
+                together,
             },
             Governance {
                 host,

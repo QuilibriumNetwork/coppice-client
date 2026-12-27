@@ -60,7 +60,7 @@ static void leave(Transport *t, JNIEnv *env, int attached) {
 }
 static int32_t exchange(void *ctx, uint32_t kind, const uint8_t *route,
     const uint8_t *request, size_t length, uint8_t *out, size_t capacity, size_t *written) {
-    if (!ctx || kind > 1 || length > OUTPUT_MAX || capacity > OUTPUT_MAX) return -1;
+    if (!ctx || kind > 2 || length > OUTPUT_MAX || capacity > OUTPUT_MAX) return -1;
     Transport *t = ctx; int attached; JNIEnv *env = enter(t, &attached);
     if (!env) return -1;
     int32_t status = -1;

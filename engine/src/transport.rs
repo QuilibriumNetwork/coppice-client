@@ -187,6 +187,12 @@ pub trait Transport {
     fn register(&mut self, registration: &DeliveryRegistration) -> Result<()>;
     /// Durably store/index one immutable record and its opaque retention metadata.
     fn put(&mut self, record: &Outbound) -> Result<()>;
+    /// Store several records, with one result for each in their order. Records don't rely on
+    /// each other's order, so a transport with a slow round trip can send them at the same time.
+    /// It may end after a failure; records without a result count as not stored.
+    fn put_many(&mut self, records: &[Outbound]) -> Vec<Result<()>> {
+        until_failure(records, |record| self.put(record))
+    }
     /// Retrieve a bounded object or blinded proof response.
     fn fetch(&mut self, request: &Fetch) -> Result<Vec<Vec<u8>>>;
     /// Batched discovery; each input has its own corresponding result vector.
@@ -625,6 +631,21 @@ pub trait DeliveryTransport {
     }
     /// Send bytes without adding member/account authentication and return the bounded response.
     fn exchange(&mut self, request: &[u8]) -> Result<Vec<u8>>;
+    /// Send independent requests, preferably at the same time, with one result for each in their
+    /// order. It may end after a failure.
+    fn exchange_many(&mut self, requests: &[Vec<u8>]) -> Vec<Result<Vec<u8>>> {
+        until_failure(requests, |request| self.exchange(request))
+    }
+}
+fn until_failure<T, R>(items: &[T], mut each: impl FnMut(&T) -> Result<R>) -> Vec<Result<R>> {
+    let mut results = Vec::with_capacity(items.len());
+    for item in items {
+        results.push(each(item));
+        if results.last().is_some_and(Result::is_err) {
+            break;
+        }
+    }
+    results
 }
 /// Runtime-independent RPC adapter for an HTTP, QUIC, relay or other anonymous delivery channel.
 pub struct RemoteDelivery<T: DeliveryTransport> {
@@ -645,7 +666,10 @@ impl<T: DeliveryTransport> RemoteDelivery<T> {
         let result = self.transport.exchange(&crate::codec::rpc_encode(
             &DeliveryFrame { kind, body }.encode(),
         )?)?;
-        if crate::codec::rpc_decode(&result)?.is_empty() {
+        Self::nothing(&result)
+    }
+    fn nothing(result: &[u8]) -> Result<()> {
+        if crate::codec::rpc_decode(result)?.is_empty() {
             Ok(())
         } else {
             Err(crate::Error::Malformed)
@@ -686,6 +710,29 @@ impl<T: DeliveryTransport> Transport for RemoteDelivery<T> {
     }
     fn put(&mut self, r: &Outbound) -> Result<()> {
         self.unit(1, r.to_bytes())
+    }
+    fn put_many(&mut self, records: &[Outbound]) -> Vec<Result<()>> {
+        let requests: Result<Vec<_>> = records
+            .iter()
+            .map(|r| {
+                crate::codec::rpc_encode(
+                    &DeliveryFrame {
+                        kind: 1,
+                        body: r.to_bytes(),
+                    }
+                    .encode(),
+                )
+            })
+            .collect();
+        match requests {
+            Ok(requests) => self
+                .transport
+                .exchange_many(&requests)
+                .into_iter()
+                .map(|result| Self::nothing(&result?))
+                .collect(),
+            Err(e) => vec![Err(e)],
+        }
     }
     fn fetch(&mut self, r: &Fetch) -> Result<Vec<Vec<u8>>> {
         self.call(2, r.encode())
@@ -785,6 +832,9 @@ impl<T: DeliveryTransport> Transport for ReplicatedDelivery<T> {
     }
     fn put(&mut self, r: &Outbound) -> Result<()> {
         self.inner.put(r)
+    }
+    fn put_many(&mut self, records: &[Outbound]) -> Vec<Result<()>> {
+        self.inner.put_many(records)
     }
     fn fetch(&mut self, r: &Fetch) -> Result<Vec<Vec<u8>>> {
         self.inner.fetch(r)

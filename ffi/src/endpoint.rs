@@ -35,6 +35,9 @@ pub struct Open {
     pub source_archive: bool,
     #[serde(default)]
     pub local_owner: Option<u64>,
+    /// The host's transport takes kind 2, several delivery requests in one call.
+    #[serde(default)]
+    pub together: bool,
 }
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]

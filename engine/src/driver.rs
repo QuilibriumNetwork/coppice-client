@@ -43,6 +43,8 @@ impl Default for DriverOptions {
         }
     }
 }
+/// Records passed to `Transport::put_many` at once.
+const UPLOADS_TOGETHER: usize = 64;
 /// Measured canonical API payload bytes and operations. HTTP/relay framing, source-IP hiding,
 /// authentication issuance, and service storage overhead are separate deployment costs.
 #[derive(Clone, Default, Debug)]
@@ -196,15 +198,26 @@ impl<S: Store, T: Transport, A: MembershipService> Driver<S, T, A> {
             }
         }
         let mut accepted = Vec::new();
-        for out in outbox {
-            if let Err(err) = self.transport.put(&out) {
+        for batch in outbox.chunks(UPLOADS_TOGETHER) {
+            let results = self.transport.put_many(batch);
+            let missing = results.len() < batch.len();
+            let mut failure = None;
+            for (out, result) in batch.iter().zip(results) {
+                match result {
+                    Ok(()) => {
+                        let size = out.to_bytes().len();
+                        Self::account(report, size, 0, self.options.download_bytes)?;
+                        accepted.push(out.id);
+                    }
+                    Err(err) => _ = failure.get_or_insert(err),
+                }
+            }
+            if missing || failure.is_some() {
                 if !accepted.is_empty() {
                     let _ = self.client.acknowledge_many(&accepted);
                 }
-                return Err(err);
+                return Err(failure.unwrap_or(Error::Malformed));
             }
-            Self::account(report, out.to_bytes().len(), 0, self.options.download_bytes)?;
-            accepted.push(out.id);
         }
         if !accepted.is_empty() {
             self.client.acknowledge_many(&accepted)?;
