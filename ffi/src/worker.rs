@@ -231,7 +231,7 @@ impl Worker {
                 let contact = GovernanceContact::from_public_bytes(&spec.owner_contact.0, &anchor)?;
                 validate_local(config.group_id(), &anchor, &contact)?;
             }
-            let (delivery, remote) = host.adapters(spec.server.0);
+            let (delivery, remote) = host.adapters(spec.server.0, spec.together);
             let endpoint = Endpoint::open(&spec, keys.build(), |client| {
                 let (contact, anchor) = match client.owner_contact()? {
                     Some(v) => v,

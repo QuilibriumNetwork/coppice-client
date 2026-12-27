@@ -16,6 +16,10 @@ typedef struct CoppiceTransportCallbacks {
     void *context;
     /* kind 0: opaque delivery RPC, route[32] = independently pinned server ID.
      * kind 1: sealed governance RPC, route[32] = authenticated owner contact.
+     * kind 2: several independent kind 0 RPCs, only if the endpoint's configuration has
+     * "together":true. Each has its length before it, 4 bytes big endian. Send them at the
+     * same time and answer in the same way and order, with the length 0xffffffff alone for
+     * one that failed.
      * Return 1 and set length <= capacity; otherwise return -1.
      * All pointers are borrowed only for the synchronous callback.
      */

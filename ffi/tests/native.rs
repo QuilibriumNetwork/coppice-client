@@ -1564,6 +1564,8 @@ struct Control {
     block: Mutex<(bool, bool)>,
     wake: Condvar,
     calls: Mutex<Vec<Vec<u8>>>,
+    /// How many requests came in each call for several.
+    together: Mutex<Vec<usize>>,
     fail_cas: Mutex<Option<(String, bool)>>,
     fail_delete: Mutex<Option<(String, bool)>>,
 }
@@ -1695,7 +1697,7 @@ unsafe extern "C" fn exchange(
     len: *mut usize,
 ) -> i32 {
     let host = &mut *(ctx as *mut Host);
-    if kind == 0 && host.control.delivery_offline.load(Ordering::SeqCst) {
+    if kind != 1 && host.control.delivery_offline.load(Ordering::SeqCst) {
         return -1;
     }
     if kind == 1 && host.control.owner_offline.load(Ordering::SeqCst) {
@@ -1729,6 +1731,25 @@ unsafe extern "C" fn exchange(
             let mut owner = host.owner.lock().unwrap();
             assert_eq!(route, owner.contact().route());
             owner.handle(request)
+        }
+        2 => {
+            assert_eq!(route, [8; 32]);
+            let (mut rest, mut answers, mut count) = (request, Vec::new(), 0);
+            while let Some((length, more)) = rest.split_first_chunk() {
+                let (one, more) = more.split_at(u32::from_be_bytes(*length) as usize);
+                let answer = host.delivery.handle(one).unwrap();
+                // Stored all the same, as when an answer gets lost.
+                if count == 1 && host.control.lose_put.swap(false, Ordering::SeqCst) {
+                    answers.extend(u32::MAX.to_be_bytes());
+                } else {
+                    answers.extend((answer.len() as u32).to_be_bytes());
+                    answers.extend(answer);
+                }
+                (rest, count) = (more, count + 1);
+            }
+            assert!(rest.is_empty() && count > 1);
+            host.control.together.lock().unwrap().push(count);
+            Ok(answers)
         }
         _ => return -1,
     };
@@ -3792,4 +3813,49 @@ fn extensionless_database_paths_do_not_self_lock_against_lease() {
     let (oh, ostatus, oresult) = open_owner_spec(&f, &policy, owner_spec);
     assert_eq!(ostatus, 0, "extensionless owner path must not self-lock: {oresult}");
     close(oh);
+}
+
+#[test]
+fn records_are_uploaded_together_where_the_host_takes_that() {
+    let _serial = SERIAL.lock().unwrap();
+    for takes_that in [true, false] {
+        let f = Fixture::new();
+        let open = |index| {
+            let mut spec = f.create(index, json!({"kind":"group"}));
+            if takes_that {
+                spec["together"] = json!(true);
+            }
+            f.opened(spec)
+        };
+        let clients = [open(0), open(1)];
+        let [a, b] = clients;
+        let ids = clients.map(member);
+        provision(&clients, &ids);
+        ok(a, json!({"op":"change_members","members":ids,"policy":{"kind":"none"}}));
+        ok(b, json!({"op":"sync"}));
+
+        let texts: Vec<_> = (1..=5u8).map(|n| hex::encode([n])).collect();
+        f.control.delivery_offline.store(true, Ordering::SeqCst);
+        for (n, text) in texts.iter().enumerate() {
+            let sent = ok(a, json!({"op":"send","sequence":n + 1,"bytes":text}));
+            assert_eq!(sent["upload_ok"], false);
+        }
+        f.control.delivery_offline.store(false, Ordering::SeqCst);
+        f.control.calls.lock().unwrap().clear();
+        f.control.together.lock().unwrap().clear();
+        // The answer for one of them gets lost, so that one stays in the queue and is sent again.
+        f.control.lose_put.store(true, Ordering::SeqCst);
+        assert_ne!(call(a, json!({"op":"flush"})).0, 0);
+        ok(a, json!({"op":"flush"}));
+        let alone = f.control.calls.lock().unwrap().iter().filter(|call| call.get(4) == Some(&1)).count();
+        let together = f.control.together.lock().unwrap().clone();
+        assert_eq!((alone, together), if takes_that { (1, vec![5]) } else { (6, vec![]) });
+
+        let polled = ok(b, json!({"op":"poll"}));
+        let events = polled["events"].as_array().unwrap();
+        let read: BTreeSet<_> = events.iter().filter(|event| event["kind"] == "message").map(|event| event["id"].as_str()).collect();
+        assert_eq!((events.len(), read.len()), (5, 5), "{polled}");
+        close(a);
+        close(b);
+    }
 }

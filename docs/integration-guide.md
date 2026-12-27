@@ -21,7 +21,7 @@ hex, byte fields are hex, and successful replies wrap their result in `ok`.
 | --- | --- |
 | `CoppiceKeyProvider` | Independent protected storage with durable compare-and-exchange. Use the supplied `CoppiceKeychain` or Android `CoppiceKeyStore` where appropriate. |
 | `CoppiceStorage.directory` | Obtain a private, backup-excluded location. Give each account, group endpoint, bootstrap request and owner its own stable path and key namespace. |
-| `CoppiceByteTransport.exchange(kind, route, request)` | Resolve authenticated routes, exchange bounded opaque bytes and enforce deadlines. Kind 0 is delivery; kind 1 is sealed owner governance. Do not attach account cookies, tokens or identifying headers to delivery traffic. |
+| `CoppiceByteTransport.exchange(kind, route, request)` | Resolve authenticated routes, exchange bounded opaque bytes and enforce deadlines. Kind 0 is delivery; kind 1 is sealed owner governance. With `"together":true` in an endpoint's configuration, kind 2 carries several delivery requests to send at the same time, which saves many round trips when receiving keys are uploaded; `coppice_mobile.h` has its framing. Do not attach account cookies, tokens or identifying headers to delivery traffic. |
 | `CoppiceApprovalPolicy.authorize(decision)` | On an owner device, check a complete proposal against authenticated identities and previously recorded consent. Deny unknown or unavailable decisions. |
 
 In a web page or Electron renderer, `coppice-client.wasm` supplies these touch points in a
