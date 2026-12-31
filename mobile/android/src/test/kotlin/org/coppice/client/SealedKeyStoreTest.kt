@@ -96,10 +96,21 @@ private fun unwrapsOnceAndForgetsWhenLocked() {
     check(fresh.read("a")!!.body()=="one")
     check(backend.unwraps==2) {"the data key was not forgotten while locked"}
 }
+private fun forgetKeyUnwrapsAgainWithoutChangingValues() {
+    val backend=MemoryBackend();val store=SealedKeyStore(backend)
+    check(store.compareExchange("a",null,"one".toByteArray()))
+    val before=store.read("a")!!
+    val unwrapsBefore=backend.unwraps
+    store.forgetKey()
+    val after=store.read("a")!!
+    check(backend.unwraps==unwrapsBefore+1) {"expected unwrap after forgetKey, got ${backend.unwraps} vs $unwrapsBefore"}
+    check(after.contentEquals(before)) {"stored value changed after forgetKey"}
+}
 fun main() {
     roundTripsAndCompareExchange()
     sealsBindNameAndVersion()
     lostKeysFailClosed()
     unwrapsOnceAndForgetsWhenLocked()
+    forgetKeyUnwrapsAgainWithoutChangingValues()
     println("SealedKeyStore checks passed")
 }

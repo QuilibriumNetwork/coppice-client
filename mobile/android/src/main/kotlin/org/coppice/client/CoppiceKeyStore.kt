@@ -12,6 +12,8 @@ import java.io.RandomAccessFile
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.Collections
+import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -34,8 +36,15 @@ class CoppiceKeyStore(context: Context, namespace: String):CoppiceKeyProvider {
             val backend=AndroidBackend(context.applicationContext,namespace)
             backend.locked { backend.erase() }
         }
+
+        private val stores=Collections.newSetFromMap(WeakHashMap<SealedKeyStore,Boolean>())
+        /** Wipes the data keys that the open key stores of this process keep in memory. Call it once the device is locked:
+         * a store only notices by itself when it is used again. Nothing stored changes. */
+        fun forgetKeys() {
+            for(core in synchronized(stores) { stores.toList() }) runCatching { core.forgetKey() }
+        }
     }
-    private val core=SealedKeyStore(AndroidBackend(context.applicationContext,namespace))
+    private val core=SealedKeyStore(AndroidBackend(context.applicationContext,namespace)).also { synchronized(stores) { stores.add(it) } }
     override fun read(name: String): ByteArray? = core.read(name)
     override fun compareExchange(name: String, expected: ByteArray?, value: ByteArray): Boolean = core.compareExchange(name,expected,value)
     override fun delete(name: String, expected: ByteArray): Boolean = core.delete(name,expected)

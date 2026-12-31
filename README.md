@@ -96,7 +96,7 @@ Create `CoppiceKeyStore(context, applicationNamespace)` and pass its instance to
 
 The Android provider (`SealedKeyStore`, since November 25, 2026) uses one Keystore key per namespace:
 
-1. A single unlocked-device-only AES-256-GCM Keystore key (the master key) wraps one random 256-bit data key, stored as a file. The data key is unwrapped once per process and wiped when the device is found locked.
+1. A single unlocked-device-only AES-256-GCM Keystore key (the master key) wraps one random 256-bit data key, stored as a file. The data key is unwrapped once per process and wiped when the device is found locked or when the host calls `CoppiceKeyStore.forgetKeys()`.
 2. Each value is its own file: a random 32-byte version, a nonce, and the value sealed with the data key, with the slot and version as authenticated context. The version is the compare-exchange token.
 3. Under the in-process and cross-process lock, a write compares the expected version with the file's and replaces the file atomically (write, fsync, rename, directory fsync). A delete removes the file after the same comparison.
 

@@ -8,7 +8,7 @@ import javax.crypto.spec.SecretKeySpec
 /** Platform-independent key store over one wrapped data key.
  *
  * A single OS keystore key (the master key) wraps one random 256-bit data key. The data key
- * is unwrapped once per instance and kept until the device is found locked; every value is
+ * is unwrapped once per instance and kept until the device is found locked or [forgetKey]; every value is
  * sealed with it (AES-256-GCM) in its own file, replaced atomically. Reads and writes make no
  * keystore calls after the first unwrap.
  *
@@ -56,6 +56,8 @@ internal class SealedKeyStore(private val backend: Backend) {
         block()
     }
     private fun forget() { dataKey?.fill(0); dataKey = null }
+    /** Wipes the cached data key, for example when the device locks. The next operation unwraps it again. */
+    fun forgetKey() = backend.locked { forget() }
     private fun key(): ByteArray {
         dataKey?.let { return it }
         val wrapped = backend.readWrapped()
