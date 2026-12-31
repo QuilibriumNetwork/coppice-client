@@ -106,11 +106,23 @@ private fun forgetKeyUnwrapsAgainWithoutChangingValues() {
     check(backend.unwraps==unwrapsBefore+1) {"expected unwrap after forgetKey, got ${backend.unwraps} vs $unwrapsBefore"}
     check(after.contentEquals(before)) {"stored value changed after forgetKey"}
 }
+private fun lockingBetweenReadAndWriteChangesNothing() {
+    val backend=MemoryBackend();val store=SealedKeyStore(backend)
+    check(store.compareExchange("a",null,"one".toByteArray()))
+    val before=store.read("a")!!.version()
+    backend.deviceIsLocked=true
+    check(runCatching {store.compareExchange("a",before,"two".toByteArray())}.exceptionOrNull()?.message=="Device is locked")
+    backend.deviceIsLocked=false
+    check(store.read("a")!!.version().contentEquals(before))
+    store.forgetKey()
+    check(store.compareExchange("a",before,"two".toByteArray()));check(store.read("a")!!.body()=="two")
+}
 fun main() {
     roundTripsAndCompareExchange()
     sealsBindNameAndVersion()
     lostKeysFailClosed()
     unwrapsOnceAndForgetsWhenLocked()
     forgetKeyUnwrapsAgainWithoutChangingValues()
+    lockingBetweenReadAndWriteChangesNothing()
     println("SealedKeyStore checks passed")
 }
